@@ -220,7 +220,7 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({
       ok: true,
       service: 'semcall-relay',
-      version: '1.0.0',
+      version: '1.1.0',
       region: REGION,
       uptimeSec: Math.floor(process.uptime()),
       onlineUsers: clients.size,
@@ -562,6 +562,34 @@ wss.on('connection', (ws, req) => {
           msgId: String(msg.msgId),
           ts: Date.now(),
         }, false);
+        break;
+      }
+
+      case 'chat_edit': {
+        const to = String(msg.to || '').trim();
+        if (!to || !msg.msgId || !msg.ciphertext || !msg.nonce) break;
+        enqueueOrDeliver(to, {
+          type: 'chat_edit',
+          from: authedUserId,
+          msgId: String(msg.msgId),
+          ciphertext: String(msg.ciphertext),
+          nonce: String(msg.nonce),
+          ts: Number(msg.ts || Date.now()),
+        }, true);
+        sendJson(ws, { type: 'chat_edit_ack', msgId: String(msg.msgId) });
+        break;
+      }
+
+      case 'chat_delete': {
+        const to = String(msg.to || '').trim();
+        if (!to || !msg.msgId) break;
+        enqueueOrDeliver(to, {
+          type: 'chat_delete',
+          from: authedUserId,
+          msgId: String(msg.msgId),
+          ts: Date.now(),
+        }, true);
+        sendJson(ws, { type: 'chat_delete_ack', msgId: String(msg.msgId) });
         break;
       }
 
