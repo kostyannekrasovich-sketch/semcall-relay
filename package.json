@@ -1,0 +1,14 @@
+{
+  "name": "semcall-relay",
+  "version": "1.0.0",
+  "description": "Zero-knowledge E2EE signaling, encrypted chat queue, binary WSS-443 voice relay, and stateless AI API proxy for SemCall",
+  "main": "server.mjs",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node test.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
