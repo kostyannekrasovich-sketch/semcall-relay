@@ -7,13 +7,14 @@ import { WebSocketServer } from 'ws';
 const PORT = Number(process.env.PORT || 7860);
 const REGION = process.env.SEMCALL_REGION || 'EU-Global';
 const STORE_PATH = process.env.SEMCALL_STORE_PATH || path.join(process.env.TMPDIR || '/tmp', 'semcall_relay_store.json');
-const MAX_QUEUE_PER_USER = 200;
+const MAX_QUEUE_PER_USER = 250;
 const QUEUE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const VOICE_FRAME_MAGIC = 0xA1;
+const GROUP_VOICE_FRAME_MAGIC = 0xA2;
 const VOICE_HEADER_LEN = 17; // 1 byte magic + 16 bytes callId ASCII/hex
 const MAX_VOICE_FRAME_BYTES = 1024;
 const AI_PROXY_RATE_LIMIT_PER_MIN = 25;
-const WS_JSON_RATE_LIMIT_PER_MIN = 180;
+const WS_JSON_RATE_LIMIT_PER_MIN = 240;
 
 const aiRateBuckets = new Map(); // ip -> { count, resetAt }
 
@@ -42,11 +43,138 @@ const ALLOWED_AI_HOSTS = new Set([
   'api.together.xyz',
 ]);
 
-// Runtime state
-const clients = new Map();       // userId -> { ws, userId, x25519Pub, ed25519Pub, displayName, countryCode, lastSeen }
-const profiles = new Map();      // userId -> { userId, x25519Pub, ed25519Pub, displayName, countryCode, updatedAt }
-const offlineQueue = new Map();  // userId -> Array<{ id, ts, payload }>
-const activeCalls = new Map();   // callId16 -> { callId, a, b, createdAt, lastFrameAt }
+// --- Zero-dependency Firebase Cloud Messaging (HTTP v1) ---
+let fcmServiceAccount = null;
+let fcmAccessToken = null;
+let fcmAccessTokenExp = 0;
+
+function loadFcmServiceAccount() {
+  try {
+    const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    const rawB64 = process.env.FIREBASE_SERVICE_ACCOUNT_B64;
+    const text = rawJson
+      ? rawJson.trim()
+      : rawB64
+        ? Buffer.from(rawB64.trim(), 'base64').toString('utf8')
+        : '';
+    if (!text) return null;
+    const parsed = JSON.parse(text);
+    if (parsed?.client_email && parsed?.private_key && parsed?.project_id) {
+      return {
+        projectId: String(parsed.project_id),
+        clientEmail: String(parsed.client_email),
+        privateKey: String(parsed.private_key).replace(/\\n/g, '\n'),
+      };
+    }
+  } catch (err) {
+    console.error('FCM service account parse error:', err?.message);
+  }
+  return null;
+}
+
+fcmServiceAccount = loadFcmServiceAccount();
+
+function base64UrlEncode(input) {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input), 'utf8');
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+async function getFcmAccessToken() {
+  if (!fcmServiceAccount) return null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (fcmAccessToken && nowSec < fcmAccessTokenExp - 120) {
+    return fcmAccessToken;
+  }
+  try {
+    const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+    const claims = base64UrlEncode(JSON.stringify({
+      iss: fcmServiceAccount.clientEmail,
+      scope: 'https://www.googleapis.com/auth/firebase.messaging',
+      aud: 'https://oauth2.googleapis.com/token',
+      iat: nowSec,
+      exp: nowSec + 3600,
+    }));
+    const signingInput = `${header}.${claims}`;
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(signingInput);
+    signer.end();
+    const signature = base64UrlEncode(signer.sign(fcmServiceAccount.privateKey));
+    const jwt = `${signingInput}.${signature}`;
+
+    const resp = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${encodeURIComponent(jwt)}`,
+    });
+    if (!resp.ok) return null;
+    const json = await resp.json();
+    if (json?.access_token) {
+      fcmAccessToken = json.access_token;
+      fcmAccessTokenExp = nowSec + Number(json.expires_in || 3600);
+      return fcmAccessToken;
+    }
+  } catch (err) {
+    console.error('FCM OAuth2 error:', err?.message);
+  }
+  return null;
+}
+
+async function sendFcmDataPush(targetUserId, dataMap, ttlSec = 60) {
+  if (!fcmServiceAccount) return false;
+  const token = fcmTokens.get(targetUserId);
+  if (!token) return false;
+  const accessToken = await getFcmAccessToken();
+  if (!accessToken) return false;
+
+  // FCM data values must all be strings
+  const cleanData = {};
+  for (const [k, v] of Object.entries(dataMap)) {
+    if (v !== undefined && v !== null) {
+      cleanData[k] = typeof v === 'string' ? v : JSON.stringify(v);
+    }
+  }
+
+  try {
+    const url = `https://fcm.googleapis.com/v1/projects/${fcmServiceAccount.projectId}/messages:send`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        message: {
+          token,
+          data: cleanData,
+          android: {
+            priority: 'HIGH',
+            ttl: `${ttlSec}s`,
+          },
+        },
+      }),
+    });
+    if (resp.status === 404 || resp.status === 400) {
+      const txt = await resp.text();
+      if (txt.includes('UNREGISTERED') || txt.includes('INVALID_ARGUMENT')) {
+        fcmTokens.delete(targetUserId);
+        scheduleSave();
+      }
+      return false;
+    }
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+// --- Runtime state ---
+const clients = new Map();          // userId -> { ws, userId, x25519Pub, ed25519Pub, displayName, countryCode, lastSeen }
+const profiles = new Map();         // userId -> { userId, x25519Pub, ed25519Pub, displayName, countryCode, updatedAt }
+const fcmTokens = new Map();        // userId -> fcmTokenString
+const offlineQueue = new Map();     // userId -> Array<{ id, ts, payload }>
+const activeCalls = new Map();      // callId16 -> { callId, a, b, createdAt, lastFrameAt }
+const groups = new Map();           // groupId -> { groupId, name, adminId, members: [userId...], createdAt, updatedAt }
+const activeGroupCalls = new Map(); // callId16 -> { callId, groupId, msgId, initiatorId, initiatorName, participants: Map(uid -> {userId, displayName, muted}), hadTwoOrMore, createdAt, lastFrameAt }
 
 function loadStore() {
   try {
@@ -55,6 +183,18 @@ function loadStore() {
     if (Array.isArray(raw.profiles)) {
       for (const p of raw.profiles) {
         if (p?.userId) profiles.set(p.userId, p);
+      }
+    }
+    if (raw.fcmTokens && typeof raw.fcmTokens === 'object') {
+      for (const [uid, tok] of Object.entries(raw.fcmTokens)) {
+        if (uid && typeof tok === 'string' && tok.length > 10) fcmTokens.set(uid, tok);
+      }
+    }
+    if (Array.isArray(raw.groups)) {
+      for (const g of raw.groups) {
+        if (g?.groupId && Array.isArray(g.members)) {
+          groups.set(g.groupId, g);
+        }
       }
     }
     const now = Date.now();
@@ -78,6 +218,8 @@ function scheduleSave() {
     try {
       const data = {
         profiles: Array.from(profiles.values()).slice(-5000),
+        fcmTokens: Object.fromEntries(fcmTokens.entries()),
+        groups: Array.from(groups.values()).slice(-1000),
         offlineQueue: Object.fromEntries(offlineQueue.entries()),
       };
       fs.writeFileSync(STORE_PATH, JSON.stringify(data), 'utf8');
@@ -102,7 +244,6 @@ function verifyEd25519Signature(ed25519PubB64, messageStr, signatureB64) {
     const rawPub = Buffer.from(ed25519PubB64, 'base64');
     let keyObject;
     if (rawPub.length === 32) {
-      // Wrap raw 32-byte Ed25519 public key into SPKI DER header
       const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
       keyObject = crypto.createPublicKey({
         key: Buffer.concat([spkiPrefix, rawPub]),
@@ -172,6 +313,77 @@ function ackQueuedItem(userId, queueId) {
   scheduleSave();
 }
 
+function buildGroupMemberDetails(memberIds) {
+  return memberIds.map((uid) => {
+    const online = clients.get(uid);
+    const prof = profiles.get(uid);
+    return {
+      userId: uid,
+      displayName: online?.displayName || prof?.displayName || 'Участник',
+      countryCode: online?.countryCode || prof?.countryCode || 'RU',
+      online: Boolean(online && online.ws.readyState === 1),
+    };
+  });
+}
+
+function findActiveCallForGroup(groupId) {
+  for (const gc of activeGroupCalls.values()) {
+    if (gc.groupId === groupId) return gc;
+  }
+  return null;
+}
+
+function serializeGroupCallState(gc, status = 'active') {
+  return {
+    type: 'group_call_state',
+    status,
+    callId: gc.callId,
+    groupId: gc.groupId,
+    msgId: gc.msgId,
+    initiatorId: gc.initiatorId,
+    initiatorName: gc.initiatorName,
+    participants: Array.from(gc.participants.values()),
+    participantCount: gc.participants.size,
+    hadTwoOrMore: gc.hadTwoOrMore,
+    startedAt: gc.createdAt,
+    ts: Date.now(),
+  };
+}
+
+function broadcastGroupCallState(gc, status = 'active', sendPush = false) {
+  const group = groups.get(gc.groupId);
+  if (!group) return;
+  const payload = serializeGroupCallState(gc, status);
+  for (const memberId of group.members) {
+    const res = enqueueOrDeliver(memberId, payload, status === 'active' || status === 'ended');
+    if (sendPush && !res.deliveredOnline && memberId !== gc.initiatorId) {
+      sendFcmDataPush(memberId, {
+        event: 'group_call_started',
+        groupId: gc.groupId,
+        groupName: group.name,
+        callId: gc.callId,
+        initiatorName: gc.initiatorName,
+        participantCount: String(gc.participants.size),
+      }, 45).catch(() => {});
+    }
+  }
+}
+
+function removeUserFromGroupCall(gc, userId) {
+  if (!gc.participants.has(userId)) return;
+  gc.participants.delete(userId);
+
+  // Rule: if initiator leaves, call continues as long as >= 2 participants remain.
+  // Once call had >= 2 participants and drops below 2, or reaches 0 participants -> end call.
+  const shouldEnd = gc.participants.size === 0 || (gc.hadTwoOrMore && gc.participants.size < 2);
+  if (shouldEnd) {
+    activeGroupCalls.delete(gc.callId);
+    broadcastGroupCallState(gc, 'ended', false);
+  } else {
+    broadcastGroupCallState(gc, 'active', false);
+  }
+}
+
 function readJsonBody(req, maxBytes = 256 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0;
@@ -220,11 +432,14 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({
       ok: true,
       service: 'semcall-relay',
-      version: '1.1.0',
+      version: '2.0.0',
       region: REGION,
       uptimeSec: Math.floor(process.uptime()),
       onlineUsers: clients.size,
       activeCalls: activeCalls.size,
+      activeGroupCalls: activeGroupCalls.size,
+      groups: groups.size,
+      fcmConfigured: Boolean(fcmServiceAccount),
     }));
     return;
   }
@@ -237,6 +452,8 @@ const server = http.createServer(async (req, res) => {
       region: REGION,
       wsPath: '/ws',
       supportsBinaryVoice: true,
+      supportsGroupCalls: true,
+      supportsFcm: Boolean(fcmServiceAccount),
       supportsAiProxy: true,
     }));
     return;
@@ -324,7 +541,7 @@ const wss = new WebSocketServer({
   server,
   path: '/ws',
   maxPayload: 256 * 1024,
-  perMessageDeflate: false, // Disable compression for lowest voice latency
+  perMessageDeflate: false,
 });
 
 wss.on('connection', (ws, req) => {
@@ -352,22 +569,41 @@ wss.on('connection', (ws, req) => {
   }, 15000);
 
   ws.on('message', (data, isBinary) => {
-    // Fast-path binary E2EE voice frame relay (zero JSON overhead)
+    // Fast-path binary E2EE voice frame relay (1-on-1 0xA1 & group 0xA2)
     if (isBinary) {
       if (!authedUserId) return;
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
-      if (buf.length <= VOICE_HEADER_LEN || buf.length > MAX_VOICE_FRAME_BYTES || buf[0] !== VOICE_FRAME_MAGIC) return;
+      if (buf.length <= VOICE_HEADER_LEN || buf.length > MAX_VOICE_FRAME_BYTES) return;
+      const magic = buf[0];
       const callId = buf.subarray(1, VOICE_HEADER_LEN).toString('utf8');
-      const session = activeCalls.get(callId);
-      if (!session) return;
-      let targetId = null;
-      if (session.a === authedUserId) targetId = session.b;
-      else if (session.b === authedUserId) targetId = session.a;
-      else return;
-      session.lastFrameAt = Date.now();
-      const target = clients.get(targetId);
-      if (target && target.ws.readyState === 1) {
-        target.ws.send(buf, { binary: true, compress: false });
+
+      if (magic === VOICE_FRAME_MAGIC) {
+        const session = activeCalls.get(callId);
+        if (!session) return;
+        let targetId = null;
+        if (session.a === authedUserId) targetId = session.b;
+        else if (session.b === authedUserId) targetId = session.a;
+        else return;
+        session.lastFrameAt = Date.now();
+        const target = clients.get(targetId);
+        if (target && target.ws.readyState === 1) {
+          target.ws.send(buf, { binary: true, compress: false });
+        }
+        return;
+      }
+
+      if (magic === GROUP_VOICE_FRAME_MAGIC) {
+        const gc = activeGroupCalls.get(callId);
+        if (!gc || !gc.participants.has(authedUserId)) return;
+        gc.lastFrameAt = Date.now();
+        for (const peerId of gc.participants.keys()) {
+          if (peerId === authedUserId) continue;
+          const target = clients.get(peerId);
+          if (target && target.ws.readyState === 1) {
+            target.ws.send(buf, { binary: true, compress: false });
+          }
+        }
+        return;
       }
       return;
     }
@@ -441,9 +677,18 @@ wss.on('connection', (ws, req) => {
         userId,
         region: REGION,
         serverTimeMs: Date.now(),
+        fcmConfigured: Boolean(fcmServiceAccount),
       });
 
       flushOfflineQueue(userId, ws);
+
+      // Push any currently active group calls for this user's groups
+      for (const gc of activeGroupCalls.values()) {
+        const g = groups.get(gc.groupId);
+        if (g && g.members.includes(userId)) {
+          sendJson(ws, serializeGroupCallState(gc, 'active'));
+        }
+      }
       return;
     }
 
@@ -451,6 +696,18 @@ wss.on('connection', (ws, req) => {
     if (me) me.lastSeen = Date.now();
 
     switch (msg.type) {
+      case 'fcm_register': {
+        const tok = String(msg.token || '').trim();
+        if (tok.length > 10) {
+          fcmTokens.set(authedUserId, tok);
+        } else {
+          fcmTokens.delete(authedUserId);
+        }
+        scheduleSave();
+        sendJson(ws, { type: 'fcm_registered', ok: true, enabled: tok.length > 10 });
+        break;
+      }
+
       case 'profile_update': {
         if (!me) break;
         if (typeof msg.displayName === 'string') {
@@ -509,6 +766,18 @@ wss.on('connection', (ws, req) => {
           ts: Date.now(),
         };
         const resDeliver = enqueueOrDeliver(to, payload, true);
+        if (!resDeliver.deliveredOnline) {
+          sendFcmDataPush(to, {
+            event: 'friend_invite',
+            from: authedUserId,
+            fromName: me.displayName,
+            fromCountry: me.countryCode,
+            fromX25519Pub: me.x25519Pub,
+            fromEd25519Pub: me.ed25519Pub,
+            inviteId: payload.inviteId,
+            ts: String(payload.ts),
+          }, 86400).catch(() => {});
+        }
         sendJson(ws, { type: 'invite_sent', to, inviteId: payload.inviteId, online: resDeliver.deliveredOnline });
         break;
       }
@@ -527,7 +796,14 @@ wss.on('connection', (ws, req) => {
           accepted: Boolean(msg.accepted),
           ts: Date.now(),
         };
-        enqueueOrDeliver(to, payload, true);
+        const resDeliver = enqueueOrDeliver(to, payload, true);
+        if (!resDeliver.deliveredOnline && payload.accepted) {
+          sendFcmDataPush(to, {
+            event: 'friend_accepted',
+            from: authedUserId,
+            fromName: me.displayName,
+          }, 86400).catch(() => {});
+        }
         break;
       }
 
@@ -544,6 +820,19 @@ wss.on('connection', (ws, req) => {
           ts: Number(msg.ts || Date.now()),
         };
         const resDeliver = enqueueOrDeliver(to, payload, true);
+        if (!resDeliver.deliveredOnline) {
+          sendFcmDataPush(to, {
+            event: 'chat_msg',
+            from: authedUserId,
+            fromName: me?.displayName || 'Контакт',
+            msgId: payload.msgId,
+            ciphertext: payload.ciphertext,
+            nonce: payload.nonce,
+            seq: String(payload.seq),
+            ts: String(payload.ts),
+            queueId: resDeliver.queueId || '',
+          }, 86400).catch(() => {});
+        }
         sendJson(ws, {
           type: 'chat_sent',
           msgId: payload.msgId,
@@ -561,7 +850,22 @@ wss.on('connection', (ws, req) => {
           from: authedUserId,
           msgId: String(msg.msgId),
           ts: Date.now(),
-        }, false);
+        }, true);
+        break;
+      }
+
+      case 'chat_read': {
+        const to = String(msg.to || '').trim();
+        if (!to) break;
+        const msgIds = Array.isArray(msg.msgIds) ? msg.msgIds.slice(0, 100).map(String) : [];
+        const upToTs = Number(msg.upToTs || Date.now());
+        enqueueOrDeliver(to, {
+          type: 'chat_read',
+          from: authedUserId,
+          msgIds,
+          upToTs,
+          ts: Date.now(),
+        }, true);
         break;
       }
 
@@ -593,6 +897,370 @@ wss.on('connection', (ws, req) => {
         break;
       }
 
+      // --- E2EE Groups ---
+      case 'group_create': {
+        const groupId = String(msg.groupId || '').trim().slice(0, 24);
+        const name = String(msg.name || 'Группа').trim().slice(0, 50);
+        const rawMembers = Array.isArray(msg.members) ? msg.members.slice(0, 32) : [];
+        if (!groupId || !me) break;
+
+        const memberSet = new Set([authedUserId]);
+        for (const m of rawMembers) {
+          const uid = String(m?.userId || '').trim();
+          if (uid && uid.length <= 24) memberSet.add(uid);
+        }
+        const memberIds = Array.from(memberSet);
+        const groupObj = {
+          groupId,
+          name,
+          adminId: authedUserId,
+          members: memberIds,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+        groups.set(groupId, groupObj);
+        scheduleSave();
+
+        const memberDetails = buildGroupMemberDetails(memberIds);
+        for (const m of rawMembers) {
+          const uid = String(m?.userId || '').trim();
+          if (!uid || uid === authedUserId) continue;
+          const payload = {
+            type: 'group_added',
+            groupId,
+            name,
+            adminId: authedUserId,
+            addedBy: authedUserId,
+            addedByName: me.displayName,
+            members: memberDetails,
+            wrappedKeyCt: String(m.wrappedKeyCt || ''),
+            wrappedKeyNonce: String(m.wrappedKeyNonce || ''),
+            ts: Date.now(),
+          };
+          const resDeliver = enqueueOrDeliver(uid, payload, true);
+          if (!resDeliver.deliveredOnline) {
+            sendFcmDataPush(uid, {
+              event: 'group_added',
+              groupId,
+              groupName: name,
+              addedByName: me.displayName,
+            }, 86400).catch(() => {});
+          }
+        }
+        sendJson(ws, {
+          type: 'group_created',
+          groupId,
+          name,
+          adminId: authedUserId,
+          members: memberDetails,
+        });
+        break;
+      }
+
+      case 'group_add_member': {
+        const groupId = String(msg.groupId || '').trim();
+        const newUserId = String(msg.newUserId || '').trim();
+        const group = groups.get(groupId);
+        // Any existing member can add contacts into the group
+        if (!group || !me || !newUserId || !group.members.includes(authedUserId)) break;
+
+        if (!group.members.includes(newUserId)) {
+          group.members.push(newUserId);
+          group.updatedAt = Date.now();
+          scheduleSave();
+        }
+        const memberDetails = buildGroupMemberDetails(group.members);
+
+        // Send wrapped E2EE group key to the newly added member
+        const addedPayload = {
+          type: 'group_added',
+          groupId: group.groupId,
+          name: group.name,
+          adminId: group.adminId,
+          addedBy: authedUserId,
+          addedByName: me.displayName,
+          members: memberDetails,
+          wrappedKeyCt: String(msg.wrappedKeyCt || ''),
+          wrappedKeyNonce: String(msg.wrappedKeyNonce || ''),
+          ts: Date.now(),
+        };
+        const resNew = enqueueOrDeliver(newUserId, addedPayload, true);
+        if (!resNew.deliveredOnline) {
+          sendFcmDataPush(newUserId, {
+            event: 'group_added',
+            groupId: group.groupId,
+            groupName: group.name,
+            addedByName: me.displayName,
+          }, 86400).catch(() => {});
+        }
+
+        // Notify existing members
+        const joinEvent = {
+          type: 'group_member_updated',
+          groupId: group.groupId,
+          name: group.name,
+          adminId: group.adminId,
+          action: 'added',
+          targetUserId: newUserId,
+          actorUserId: authedUserId,
+          actorName: me.displayName,
+          members: memberDetails,
+          ts: Date.now(),
+        };
+        for (const uid of group.members) {
+          if (uid === newUserId) continue;
+          enqueueOrDeliver(uid, joinEvent, true);
+        }
+
+        // If a group call is active right now, send its state to the new member
+        const activeGc = findActiveCallForGroup(groupId);
+        if (activeGc) {
+          enqueueOrDeliver(newUserId, serializeGroupCallState(activeGc, 'active'), false);
+        }
+        break;
+      }
+
+      case 'group_leave': {
+        const groupId = String(msg.groupId || '').trim();
+        const group = groups.get(groupId);
+        if (!group || !group.members.includes(authedUserId)) break;
+
+        // Remove from active call if participating
+        const activeGc = findActiveCallForGroup(groupId);
+        if (activeGc) {
+          removeUserFromGroupCall(activeGc, authedUserId);
+        }
+
+        group.members = group.members.filter((id) => id !== authedUserId);
+        if (group.members.length === 0) {
+          groups.delete(groupId);
+        } else {
+          if (group.adminId === authedUserId) {
+            group.adminId = group.members[0];
+          }
+          group.updatedAt = Date.now();
+          const memberDetails = buildGroupMemberDetails(group.members);
+          const leaveEvent = {
+            type: 'group_member_updated',
+            groupId: group.groupId,
+            name: group.name,
+            adminId: group.adminId,
+            action: 'left',
+            targetUserId: authedUserId,
+            actorUserId: authedUserId,
+            actorName: me?.displayName || 'Участник',
+            members: memberDetails,
+            ts: Date.now(),
+          };
+          for (const uid of group.members) {
+            enqueueOrDeliver(uid, leaveEvent, true);
+          }
+        }
+        scheduleSave();
+        sendJson(ws, { type: 'group_left', groupId });
+        break;
+      }
+
+      case 'group_rename': {
+        const groupId = String(msg.groupId || '').trim();
+        const newName = String(msg.name || '').trim().slice(0, 50);
+        const group = groups.get(groupId);
+        if (!group || !newName || !group.members.includes(authedUserId)) break;
+        group.name = newName;
+        group.updatedAt = Date.now();
+        scheduleSave();
+        const memberDetails = buildGroupMemberDetails(group.members);
+        for (const uid of group.members) {
+          enqueueOrDeliver(uid, {
+            type: 'group_member_updated',
+            groupId,
+            name: newName,
+            adminId: group.adminId,
+            action: 'renamed',
+            actorUserId: authedUserId,
+            actorName: me?.displayName || 'Участник',
+            members: memberDetails,
+            ts: Date.now(),
+          }, true);
+        }
+        break;
+      }
+
+      case 'group_msg': {
+        const groupId = String(msg.groupId || '').trim();
+        const group = groups.get(groupId);
+        if (!group || !group.members.includes(authedUserId) || !msg.ciphertext || !msg.nonce || !msg.msgId) break;
+        const payload = {
+          type: 'group_msg',
+          groupId,
+          from: authedUserId,
+          fromName: me?.displayName || 'Участник',
+          msgId: String(msg.msgId),
+          ciphertext: String(msg.ciphertext),
+          nonce: String(msg.nonce),
+          seq: Number(msg.seq || 0),
+          ts: Number(msg.ts || Date.now()),
+        };
+        let deliveredAnyOnline = false;
+        for (const uid of group.members) {
+          if (uid === authedUserId) continue;
+          const resDeliver = enqueueOrDeliver(uid, payload, true);
+          if (resDeliver.deliveredOnline) {
+            deliveredAnyOnline = true;
+          } else {
+            sendFcmDataPush(uid, {
+              event: 'group_msg',
+              groupId,
+              groupName: group.name,
+              from: authedUserId,
+              fromName: payload.fromName,
+              msgId: payload.msgId,
+              ciphertext: payload.ciphertext,
+              nonce: payload.nonce,
+              seq: String(payload.seq),
+              ts: String(payload.ts),
+              queueId: resDeliver.queueId || '',
+            }, 86400).catch(() => {});
+          }
+        }
+        sendJson(ws, {
+          type: 'group_msg_sent',
+          groupId,
+          msgId: payload.msgId,
+          deliveredOnline: deliveredAnyOnline,
+        });
+        break;
+      }
+
+      case 'group_read': {
+        const groupId = String(msg.groupId || '').trim();
+        const group = groups.get(groupId);
+        if (!group || !group.members.includes(authedUserId)) break;
+        const upToTs = Number(msg.upToTs || Date.now());
+        for (const uid of group.members) {
+          if (uid === authedUserId) continue;
+          enqueueOrDeliver(uid, {
+            type: 'group_read',
+            groupId,
+            from: authedUserId,
+            upToTs,
+            ts: Date.now(),
+          }, true);
+        }
+        break;
+      }
+
+      case 'group_edit': {
+        const groupId = String(msg.groupId || '').trim();
+        const group = groups.get(groupId);
+        if (!group || !group.members.includes(authedUserId) || !msg.msgId || !msg.ciphertext || !msg.nonce) break;
+        for (const uid of group.members) {
+          if (uid === authedUserId) continue;
+          enqueueOrDeliver(uid, {
+            type: 'group_edit',
+            groupId,
+            from: authedUserId,
+            msgId: String(msg.msgId),
+            ciphertext: String(msg.ciphertext),
+            nonce: String(msg.nonce),
+            ts: Number(msg.ts || Date.now()),
+          }, true);
+        }
+        sendJson(ws, { type: 'group_edit_ack', groupId, msgId: String(msg.msgId) });
+        break;
+      }
+
+      case 'group_delete': {
+        const groupId = String(msg.groupId || '').trim();
+        const group = groups.get(groupId);
+        if (!group || !group.members.includes(authedUserId) || !msg.msgId) break;
+        for (const uid of group.members) {
+          if (uid === authedUserId) continue;
+          enqueueOrDeliver(uid, {
+            type: 'group_delete',
+            groupId,
+            from: authedUserId,
+            msgId: String(msg.msgId),
+            ts: Date.now(),
+          }, true);
+        }
+        sendJson(ws, { type: 'group_delete_ack', groupId, msgId: String(msg.msgId) });
+        break;
+      }
+
+      // --- Group Audio Calls (Multi-party E2EE) ---
+      case 'group_call_start': {
+        const groupId = String(msg.groupId || '').trim();
+        const group = groups.get(groupId);
+        if (!group || !me || !group.members.includes(authedUserId)) break;
+
+        let gc = findActiveCallForGroup(groupId);
+        if (gc) {
+          // Join already-active group call instead of duplicating
+          gc.participants.set(authedUserId, { userId: authedUserId, displayName: me.displayName, muted: false });
+          if (gc.participants.size >= 2) gc.hadTwoOrMore = true;
+          gc.lastFrameAt = Date.now();
+          broadcastGroupCallState(gc, 'active', false);
+          break;
+        }
+
+        const callId = String(msg.callId || crypto.randomBytes(8).toString('hex')).slice(0, 16).padEnd(16, '0');
+        const msgId = String(msg.msgId || `gcall_${callId}`);
+        const participants = new Map();
+        participants.set(authedUserId, { userId: authedUserId, displayName: me.displayName, muted: false });
+
+        gc = {
+          callId,
+          groupId,
+          msgId,
+          initiatorId: authedUserId,
+          initiatorName: me.displayName,
+          participants,
+          hadTwoOrMore: false,
+          createdAt: Date.now(),
+          lastFrameAt: Date.now(),
+        };
+        activeGroupCalls.set(callId, gc);
+        broadcastGroupCallState(gc, 'active', true);
+        break;
+      }
+
+      case 'group_call_join': {
+        const callId = String(msg.callId || '').trim();
+        const groupId = String(msg.groupId || '').trim();
+        const gc = activeGroupCalls.get(callId) || (groupId ? findActiveCallForGroup(groupId) : null);
+        if (!gc || !me) break;
+        const group = groups.get(gc.groupId);
+        if (!group || !group.members.includes(authedUserId)) break;
+
+        gc.participants.set(authedUserId, { userId: authedUserId, displayName: me.displayName, muted: false });
+        if (gc.participants.size >= 2) gc.hadTwoOrMore = true;
+        gc.lastFrameAt = Date.now();
+        broadcastGroupCallState(gc, 'active', false);
+        break;
+      }
+
+      case 'group_call_mute': {
+        const callId = String(msg.callId || '').trim();
+        const gc = activeGroupCalls.get(callId);
+        if (!gc) break;
+        const p = gc.participants.get(authedUserId);
+        if (p) {
+          p.muted = Boolean(msg.muted);
+          broadcastGroupCallState(gc, 'active', false);
+        }
+        break;
+      }
+
+      case 'group_call_leave': {
+        const callId = String(msg.callId || '').trim();
+        const gc = activeGroupCalls.get(callId);
+        if (!gc) break;
+        removeUserFromGroupCall(gc, authedUserId);
+        break;
+      }
+
+      // --- 1-on-1 E2EE Calls ---
       case 'call_start': {
         const to = String(msg.to || '').trim();
         const rawCallId = String(msg.callId || '').slice(0, 16).padEnd(16, '0');
@@ -604,7 +1272,7 @@ wss.on('connection', (ws, req) => {
           createdAt: Date.now(),
           lastFrameAt: Date.now(),
         });
-        const resDeliver = enqueueOrDeliver(to, {
+        const incomingPayload = {
           type: 'call_incoming',
           callId: rawCallId,
           from: authedUserId,
@@ -616,12 +1284,28 @@ wss.on('connection', (ws, req) => {
           codecProfile: msg.codecProfile || null,
           sdpOffer: msg.sdpOffer || null,
           ts: Date.now(),
-        }, false);
+        };
+        const resDeliver = enqueueOrDeliver(to, incomingPayload, false);
+        if (!resDeliver.deliveredOnline) {
+          // Wake sleeping peer instantly via high-priority FCM push!
+          sendFcmDataPush(to, {
+            event: 'call_incoming',
+            callId: rawCallId,
+            from: authedUserId,
+            fromName: me.displayName,
+            fromCountry: me.countryCode,
+            ephemeralPub: incomingPayload.ephemeralPub,
+            ephemeralSig: incomingPayload.ephemeralSig,
+            codecProfile: incomingPayload.codecProfile ? JSON.stringify(incomingPayload.codecProfile) : '',
+            ts: String(incomingPayload.ts),
+          }, 35).catch(() => {});
+        }
         sendJson(ws, {
           type: 'call_ringing',
           callId: rawCallId,
           to,
           peerOnline: resDeliver.deliveredOnline,
+          pushSent: !resDeliver.deliveredOnline && fcmTokens.has(to),
         });
         break;
       }
@@ -704,7 +1388,7 @@ wss.on('connection', (ws, req) => {
     if (current && current.ws === ws) {
       clients.delete(authedUserId);
     }
-    // Terminate any active call where this user disconnected
+    // Terminate any 1-on-1 active call where this user disconnected
     for (const [cid, session] of activeCalls.entries()) {
       if (session.a === authedUserId || session.b === authedUserId) {
         const peerId = session.a === authedUserId ? session.b : session.a;
@@ -718,10 +1402,16 @@ wss.on('connection', (ws, req) => {
         }, false);
       }
     }
+    // Leave any active group call cleanly (respects >= 2 remaining rule!)
+    for (const gc of Array.from(activeGroupCalls.values())) {
+      if (gc.participants.has(authedUserId)) {
+        removeUserFromGroupCall(gc, authedUserId);
+      }
+    }
   });
 });
 
-// Cleanup stale calls every 60s
+// Cleanup stale calls every 30s
 setInterval(() => {
   const now = Date.now();
   for (const [cid, session] of activeCalls.entries()) {
@@ -729,8 +1419,16 @@ setInterval(() => {
       activeCalls.delete(cid);
     }
   }
-}, 60000);
+  for (const [cid, gc] of Array.from(activeGroupCalls.entries())) {
+    const waitingTooLong = !gc.hadTwoOrMore && (now - gc.createdAt > 2 * 60 * 1000);
+    const silentTooLong = now - gc.lastFrameAt > 10 * 60 * 1000;
+    if (waitingTooLong || silentTooLong) {
+      activeGroupCalls.delete(cid);
+      broadcastGroupCallState(gc, 'ended', false);
+    }
+  }
+}, 30000);
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`SemCall Relay listening on :${PORT} (region=${REGION})`);
+  console.log(`SemCall Relay v2.0.0 listening on :${PORT} (region=${REGION}, fcm=${Boolean(fcmServiceAccount)})`);
 });
