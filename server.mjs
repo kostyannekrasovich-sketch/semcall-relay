@@ -432,7 +432,7 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({
       ok: true,
       service: 'semcall-relay',
-      version: '2.0.0',
+      version: '2.1.0',
       region: REGION,
       uptimeSec: Math.floor(process.uptime()),
       onlineUsers: clients.size,
@@ -902,7 +902,28 @@ wss.on('connection', (ws, req) => {
         const groupId = String(msg.groupId || '').trim().slice(0, 24);
         const name = String(msg.name || 'Группа').trim().slice(0, 50);
         const rawMembers = Array.isArray(msg.members) ? msg.members.slice(0, 32) : [];
-        if (!groupId || !me) break;
+        if (!groupId || !/^grp_[a-zA-Z0-9_-]{6,20}$/.test(groupId) || !me) break;
+
+        // Security: never allow overwriting an existing group created by another user!
+        const existingGroup = groups.get(groupId);
+        if (existingGroup) {
+          if (existingGroup.adminId === authedUserId) {
+            sendJson(ws, {
+              type: 'group_created',
+              groupId,
+              name: existingGroup.name,
+              adminId: existingGroup.adminId,
+              members: buildGroupMemberDetails(existingGroup.members),
+            });
+          } else {
+            sendJson(ws, { type: 'error', code: 'GROUP_EXISTS', groupId });
+          }
+          break;
+        }
+        if (groups.size >= 2000) {
+          sendJson(ws, { type: 'error', code: 'GROUP_LIMIT' });
+          break;
+        }
 
         const memberSet = new Set([authedUserId]);
         for (const m of rawMembers) {
@@ -961,8 +982,9 @@ wss.on('connection', (ws, req) => {
         const groupId = String(msg.groupId || '').trim();
         const newUserId = String(msg.newUserId || '').trim();
         const group = groups.get(groupId);
-        // Any existing member can add contacts into the group
+        // Any existing member can add contacts into the group (up to 32 members)
         if (!group || !me || !newUserId || !group.members.includes(authedUserId)) break;
+        if (!group.members.includes(newUserId) && group.members.length >= 32) break;
 
         if (!group.members.includes(newUserId)) {
           group.members.push(newUserId);
@@ -1204,7 +1226,11 @@ wss.on('connection', (ws, req) => {
           break;
         }
 
-        const callId = String(msg.callId || crypto.randomBytes(8).toString('hex')).slice(0, 16).padEnd(16, '0');
+        let callId = String(msg.callId || crypto.randomBytes(8).toString('hex')).slice(0, 16).padEnd(16, '0');
+        // Security: never overwrite an active group call belonging to another group
+        if (activeGroupCalls.has(callId)) {
+          callId = crypto.randomBytes(8).toString('hex');
+        }
         const msgId = String(msg.msgId || `gcall_${callId}`);
         const participants = new Map();
         participants.set(authedUserId, { userId: authedUserId, displayName: me.displayName, muted: false });
@@ -1264,12 +1290,18 @@ wss.on('connection', (ws, req) => {
       case 'call_start': {
         const to = String(msg.to || '').trim();
         const rawCallId = String(msg.callId || '').slice(0, 16).padEnd(16, '0');
-        if (!to || !me) break;
+        if (!to || to === authedUserId || !me) break;
+        // Security: prevent hijacking/overwriting another user's active callId
+        const existingCall = activeCalls.get(rawCallId);
+        if (existingCall && (existingCall.a !== authedUserId || existingCall.b !== to)) {
+          sendJson(ws, { type: 'error', code: 'CALL_ID_CONFLICT', callId: rawCallId });
+          break;
+        }
         activeCalls.set(rawCallId, {
           callId: rawCallId,
           a: authedUserId,
           b: to,
-          createdAt: Date.now(),
+          createdAt: existingCall?.createdAt || Date.now(),
           lastFrameAt: Date.now(),
         });
         const incomingPayload = {
@@ -1313,8 +1345,13 @@ wss.on('connection', (ws, req) => {
       case 'call_accept': {
         const callId = String(msg.callId || '');
         const session = activeCalls.get(callId);
-        if (!session) break;
-        const peerId = session.a === authedUserId ? session.b : session.a;
+        if (!session) {
+          sendJson(ws, { type: 'call_hangup', callId, reason: 'call_already_ended', ts: Date.now() });
+          break;
+        }
+        // Security: only the intended callee (session.b) may accept this call
+        if (session.b !== authedUserId) break;
+        const peerId = session.a;
         session.lastFrameAt = Date.now();
         enqueueOrDeliver(peerId, {
           type: 'call_accepted',
@@ -1333,7 +1370,7 @@ wss.on('connection', (ws, req) => {
       case 'call_ice': {
         const callId = String(msg.callId || '');
         const session = activeCalls.get(callId);
-        if (!session) break;
+        if (!session || (session.a !== authedUserId && session.b !== authedUserId)) break;
         const peerId = session.a === authedUserId ? session.b : session.a;
         enqueueOrDeliver(peerId, {
           type: 'call_ice',
@@ -1347,7 +1384,7 @@ wss.on('connection', (ws, req) => {
       case 'call_switch_transport': {
         const callId = String(msg.callId || '');
         const session = activeCalls.get(callId);
-        if (!session) break;
+        if (!session || (session.a !== authedUserId && session.b !== authedUserId)) break;
         const peerId = session.a === authedUserId ? session.b : session.a;
         enqueueOrDeliver(peerId, {
           type: 'call_switch_transport',
@@ -1363,7 +1400,7 @@ wss.on('connection', (ws, req) => {
       case 'call_hangup': {
         const callId = String(msg.callId || '');
         const session = activeCalls.get(callId);
-        if (!session) break;
+        if (!session || (session.a !== authedUserId && session.b !== authedUserId)) break;
         const peerId = session.a === authedUserId ? session.b : session.a;
         activeCalls.delete(callId);
         enqueueOrDeliver(peerId, {
@@ -1411,7 +1448,7 @@ wss.on('connection', (ws, req) => {
   });
 });
 
-// Cleanup stale calls every 30s
+// Cleanup stale calls, expired rate-limit buckets, and expired offline queues every 30s
 setInterval(() => {
   const now = Date.now();
   for (const [cid, session] of activeCalls.entries()) {
@@ -1427,8 +1464,23 @@ setInterval(() => {
       broadcastGroupCallState(gc, 'ended', false);
     }
   }
+  for (const [ip, bucket] of aiRateBuckets.entries()) {
+    if (now > bucket.resetAt) aiRateBuckets.delete(ip);
+  }
+  let queueDirty = false;
+  for (const [uid, items] of offlineQueue.entries()) {
+    const fresh = items.filter((item) => item && now - (item.ts || 0) < QUEUE_TTL_MS);
+    if (fresh.length === 0) {
+      offlineQueue.delete(uid);
+      queueDirty = true;
+    } else if (fresh.length !== items.length) {
+      offlineQueue.set(uid, fresh);
+      queueDirty = true;
+    }
+  }
+  if (queueDirty) scheduleSave();
 }, 30000);
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`SemCall Relay v2.0.0 listening on :${PORT} (region=${REGION}, fcm=${Boolean(fcmServiceAccount)})`);
+  console.log(`SemCall Relay v2.1.0 listening on :${PORT} (region=${REGION}, fcm=${Boolean(fcmServiceAccount)})`);
 });
