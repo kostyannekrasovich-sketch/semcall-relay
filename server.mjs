@@ -11,6 +11,23 @@ const MAX_QUEUE_PER_USER = 200;
 const QUEUE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const VOICE_FRAME_MAGIC = 0xA1;
 const VOICE_HEADER_LEN = 17; // 1 byte magic + 16 bytes callId ASCII/hex
+const MAX_VOICE_FRAME_BYTES = 1024;
+const AI_PROXY_RATE_LIMIT_PER_MIN = 25;
+const WS_JSON_RATE_LIMIT_PER_MIN = 180;
+
+const aiRateBuckets = new Map(); // ip -> { count, resetAt }
+
+function checkAiRateLimit(ip) {
+  const now = Date.now();
+  const bucket = aiRateBuckets.get(ip);
+  if (!bucket || now > bucket.resetAt) {
+    aiRateBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  if (bucket.count >= AI_PROXY_RATE_LIMIT_PER_MIN) return false;
+  bucket.count++;
+  return true;
+}
 
 const ALLOWED_AI_HOSTS = new Set([
   'api.groq.com',
@@ -226,6 +243,12 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && pathname === '/api/ai-proxy') {
+    const clientIp = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown').split(',')[0].trim();
+    if (!checkAiRateLimit(clientIp)) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: 'Rate limit exceeded' }));
+      return;
+    }
     try {
       const body = await readJsonBody(req, 256 * 1024);
       const targetUrlStr = String(body.providerUrl || '').trim();
@@ -312,6 +335,8 @@ wss.on('connection', (ws, req) => {
 
   const nonce = crypto.randomBytes(24).toString('hex');
   let authedUserId = null;
+  let wsJsonCount = 0;
+  let wsJsonWindowReset = Date.now() + 60_000;
 
   sendJson(ws, {
     type: 'challenge',
@@ -331,7 +356,7 @@ wss.on('connection', (ws, req) => {
     if (isBinary) {
       if (!authedUserId) return;
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
-      if (buf.length <= VOICE_HEADER_LEN || buf[0] !== VOICE_FRAME_MAGIC) return;
+      if (buf.length <= VOICE_HEADER_LEN || buf.length > MAX_VOICE_FRAME_BYTES || buf[0] !== VOICE_FRAME_MAGIC) return;
       const callId = buf.subarray(1, VOICE_HEADER_LEN).toString('utf8');
       const session = activeCalls.get(callId);
       if (!session) return;
@@ -346,6 +371,14 @@ wss.on('connection', (ws, req) => {
       }
       return;
     }
+
+    const nowWindow = Date.now();
+    if (nowWindow > wsJsonWindowReset) {
+      wsJsonCount = 0;
+      wsJsonWindowReset = nowWindow + 60_000;
+    }
+    wsJsonCount++;
+    if (wsJsonCount > WS_JSON_RATE_LIMIT_PER_MIN) return;
 
     let msg;
     try {
@@ -550,6 +583,7 @@ wss.on('connection', (ws, req) => {
           fromName: me.displayName,
           fromCountry: me.countryCode,
           ephemeralPub: String(msg.ephemeralPub || ''),
+          ephemeralSig: String(msg.ephemeralSig || ''),
           transport: String(msg.transport || 'WSS_E2EE_OPUS'),
           codecProfile: msg.codecProfile || null,
           sdpOffer: msg.sdpOffer || null,
@@ -575,6 +609,7 @@ wss.on('connection', (ws, req) => {
           callId,
           from: authedUserId,
           ephemeralPub: String(msg.ephemeralPub || ''),
+          ephemeralSig: String(msg.ephemeralSig || ''),
           transport: String(msg.transport || 'WSS_E2EE_OPUS'),
           codecProfile: msg.codecProfile || null,
           sdpAnswer: msg.sdpAnswer || null,
