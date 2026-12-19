@@ -1,9 +1,9 @@
 {
-    "versionCode":  13,
-    "versionName":  "2.2.0",
-    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.2.0/SemCall.apk",
-    "sha256":  "0ea3070bce776462cd9f02b18430c5eddaf9a8d218d3f0fcba946c164fe807b5",
-    "sizeBytes":  4890175,
-    "changelog":  "Исправлены фоновые уведомления/звонки (Cloud Firestore + FCM topic fallback + WakeLock), ложные синие галочки, добавлена проверка разрешений, статус серверов/токенов и автообновления из GitHub Releases.",
-    "releasedAt":  "2026-12-19T17:00:51Z"
+    "versionCode":  14,
+    "versionName":  "2.2.1",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.2.1/SemCall.apk",
+    "sha256":  "ab74d419691e71b15e5f0660f8eee755dcad45333053be2ad571918e0498e556",
+    "sizeBytes":  5586555,
+    "changelog":  "Новая неоновая иконка приложения SemCall + 3 доп. оптимизации фона (авто-сон сокета после фоновых инвайтов, точный WakeLock для ack доставки, защита от дублей звука и 5x меньше пингов).",
+    "releasedAt":  "2026-12-19T17:16:20Z"
 }
