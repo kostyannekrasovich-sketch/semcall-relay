@@ -1,0 +1,9 @@
+{
+    "versionCode":  13,
+    "versionName":  "2.2.0",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.2.0/SemCall.apk",
+    "sha256":  "0ea3070bce776462cd9f02b18430c5eddaf9a8d218d3f0fcba946c164fe807b5",
+    "sizeBytes":  4890175,
+    "changelog":  "Исправлены фоновые уведомления/звонки (Cloud Firestore + FCM topic fallback + WakeLock), ложные синие галочки, добавлена проверка разрешений, статус серверов/токенов и автообновления из GitHub Releases.",
+    "releasedAt":  "2026-12-19T17:00:51Z"
+}

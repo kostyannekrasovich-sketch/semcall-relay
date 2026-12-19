@@ -43,10 +43,13 @@ const ALLOWED_AI_HOSTS = new Set([
   'api.together.xyz',
 ]);
 
-// --- Zero-dependency Firebase Cloud Messaging (HTTP v1) ---
+// --- Zero-dependency Firebase Cloud Messaging (HTTP v1) + Cloud Firestore Persistence ---
 let fcmServiceAccount = null;
 let fcmAccessToken = null;
 let fcmAccessTokenExp = 0;
+let cloudStoreOk = false;
+let cloudSaveInFlight = false;
+let cloudSavePending = false;
 
 function loadFcmServiceAccount() {
   try {
@@ -89,7 +92,7 @@ async function getFcmAccessToken() {
     const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
     const claims = base64UrlEncode(JSON.stringify({
       iss: fcmServiceAccount.clientEmail,
-      scope: 'https://www.googleapis.com/auth/firebase.messaging',
+      scope: 'https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/datastore',
       aud: 'https://oauth2.googleapis.com/token',
       iat: nowSec,
       exp: nowSec + 3600,
@@ -119,10 +122,73 @@ async function getFcmAccessToken() {
   return null;
 }
 
+function firestoreDocUrl(docName) {
+  return `https://firestore.googleapis.com/v1/projects/${fcmServiceAccount.projectId}/databases/(default)/documents/semcall_state/${docName}`;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 5000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function firestoreReadJsonDoc(docName, accessToken) {
+  const resp = await fetchWithTimeout(firestoreDocUrl(docName), {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  }, 5000);
+  if (resp.status === 404) return { exists: false, data: null };
+  if (!resp.ok) throw new Error(`Firestore GET ${docName} HTTP ${resp.status}`);
+  const doc = await resp.json();
+  const rawStr = doc?.fields?.json?.stringValue;
+  if (!rawStr) return { exists: true, data: null };
+  return { exists: true, data: JSON.parse(rawStr) };
+}
+
+async function firestoreWriteJsonDoc(docName, obj, accessToken) {
+  const jsonStr = JSON.stringify(obj);
+  if (Buffer.byteLength(jsonStr, 'utf8') > 750 * 1024) {
+    throw new Error(`Firestore doc ${docName} exceeds 750 KB safety cap`);
+  }
+  const resp = await fetchWithTimeout(firestoreDocUrl(docName), {
+    method: 'PATCH',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      fields: {
+        json: { stringValue: jsonStr },
+        updatedAt: { integerValue: String(Date.now()) },
+      },
+    }),
+  }, 6000);
+  if (!resp.ok) throw new Error(`Firestore PATCH ${docName} HTTP ${resp.status}`);
+}
+
+async function sendFcmPayload(messageBody, accessToken) {
+  const url = `https://fcm.googleapis.com/v1/projects/${fcmServiceAccount.projectId}/messages:send`;
+  const resp = await fetchWithTimeout(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({ message: messageBody }),
+  }, 6000);
+  if (resp.ok) return { ok: true, invalidToken: false };
+  const txt = await resp.text().catch(() => '');
+  const invalidToken = (resp.status === 404 || resp.status === 400) &&
+    (txt.includes('UNREGISTERED') || txt.includes('INVALID_ARGUMENT'));
+  return { ok: false, invalidToken, status: resp.status };
+}
+
 async function sendFcmDataPush(targetUserId, dataMap, ttlSec = 60) {
   if (!fcmServiceAccount) return false;
-  const token = fcmTokens.get(targetUserId);
-  if (!token) return false;
   const accessToken = await getFcmAccessToken();
   if (!accessToken) return false;
 
@@ -133,35 +199,28 @@ async function sendFcmDataPush(targetUserId, dataMap, ttlSec = 60) {
       cleanData[k] = typeof v === 'string' ? v : JSON.stringify(v);
     }
   }
+  const androidCfg = {
+    priority: 'HIGH',
+    ttl: `${ttlSec}s`,
+  };
 
   try {
-    const url = `https://fcm.googleapis.com/v1/projects/${fcmServiceAccount.projectId}/messages:send`;
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${accessToken}`,
-      },
-      body: JSON.stringify({
-        message: {
-          token,
-          data: cleanData,
-          android: {
-            priority: 'HIGH',
-            ttl: `${ttlSec}s`,
-          },
-        },
-      }),
-    });
-    if (resp.status === 404 || resp.status === 400) {
-      const txt = await resp.text();
-      if (txt.includes('UNREGISTERED') || txt.includes('INVALID_ARGUMENT')) {
+    const token = fcmTokens.get(targetUserId);
+    if (token) {
+      const res = await sendFcmPayload({ token, data: cleanData, android: androidCfg }, accessToken);
+      if (res.ok) return true;
+      if (res.invalidToken) {
         fcmTokens.delete(targetUserId);
         scheduleSave();
       }
-      return false;
     }
-    return resp.ok;
+    // Topic fallback: delivers even if direct registration token was lost or rotated!
+    const topicRes = await sendFcmPayload({
+      topic: `sc_u_${targetUserId}`,
+      data: cleanData,
+      android: androidCfg,
+    }, accessToken);
+    return topicRes.ok;
   } catch {
     return false;
   }
@@ -176,37 +235,118 @@ const activeCalls = new Map();      // callId16 -> { callId, a, b, createdAt, la
 const groups = new Map();           // groupId -> { groupId, name, adminId, members: [userId...], createdAt, updatedAt }
 const activeGroupCalls = new Map(); // callId16 -> { callId, groupId, msgId, initiatorId, initiatorName, participants: Map(uid -> {userId, displayName, muted}), hadTwoOrMore, createdAt, lastFrameAt }
 
-function loadStore() {
-  try {
-    if (!fs.existsSync(STORE_PATH)) return;
-    const raw = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8'));
-    if (Array.isArray(raw.profiles)) {
-      for (const p of raw.profiles) {
-        if (p?.userId) profiles.set(p.userId, p);
+function applyStoreData(raw) {
+  if (!raw || typeof raw !== 'object') return;
+  if (Array.isArray(raw.profiles)) {
+    for (const p of raw.profiles) {
+      if (p?.userId) {
+        const prev = profiles.get(p.userId);
+        if (!prev || (p.updatedAt || 0) >= (prev.updatedAt || 0)) {
+          profiles.set(p.userId, p);
+        }
       }
     }
-    if (raw.fcmTokens && typeof raw.fcmTokens === 'object') {
-      for (const [uid, tok] of Object.entries(raw.fcmTokens)) {
-        if (uid && typeof tok === 'string' && tok.length > 10) fcmTokens.set(uid, tok);
-      }
+  }
+  if (raw.fcmTokens && typeof raw.fcmTokens === 'object') {
+    for (const [uid, tok] of Object.entries(raw.fcmTokens)) {
+      if (uid && typeof tok === 'string' && tok.length > 10) fcmTokens.set(uid, tok);
     }
-    if (Array.isArray(raw.groups)) {
-      for (const g of raw.groups) {
-        if (g?.groupId && Array.isArray(g.members)) {
+  }
+  if (Array.isArray(raw.groups)) {
+    for (const g of raw.groups) {
+      if (g?.groupId && Array.isArray(g.members)) {
+        const prev = groups.get(g.groupId);
+        if (!prev || (g.updatedAt || 0) >= (prev.updatedAt || 0)) {
           groups.set(g.groupId, g);
         }
       }
     }
-    const now = Date.now();
-    if (raw.offlineQueue && typeof raw.offlineQueue === 'object') {
-      for (const [uid, items] of Object.entries(raw.offlineQueue)) {
-        if (!Array.isArray(items)) continue;
-        const fresh = items.filter((item) => item && now - (item.ts || 0) < QUEUE_TTL_MS);
-        if (fresh.length > 0) offlineQueue.set(uid, fresh.slice(-MAX_QUEUE_PER_USER));
+  }
+  const now = Date.now();
+  if (raw.offlineQueue && typeof raw.offlineQueue === 'object') {
+    for (const [uid, items] of Object.entries(raw.offlineQueue)) {
+      if (!Array.isArray(items)) continue;
+      const existing = offlineQueue.get(uid) || [];
+      const seenIds = new Set(existing.map((it) => it?.id).filter(Boolean));
+      const merged = [...existing];
+      for (const item of items) {
+        if (!item || now - (item.ts || 0) >= QUEUE_TTL_MS) continue;
+        if (item.id && seenIds.has(item.id)) continue;
+        if (item.id) seenIds.add(item.id);
+        merged.push(item);
       }
+      merged.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+      if (merged.length > 0) offlineQueue.set(uid, merged.slice(-MAX_QUEUE_PER_USER));
     }
+  }
+}
+
+function loadStore() {
+  try {
+    if (!fs.existsSync(STORE_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8'));
+    applyStoreData(raw);
   } catch {
     // Ignore corrupt store on fresh start
+  }
+}
+
+async function loadCloudStore() {
+  if (!fcmServiceAccount) return;
+  try {
+    const accessToken = await getFcmAccessToken();
+    if (!accessToken) {
+      cloudStoreOk = false;
+      return;
+    }
+    const coreRes = await firestoreReadJsonDoc('relay_core', accessToken);
+    if (coreRes.data) applyStoreData(coreRes.data);
+    const queueRes = await firestoreReadJsonDoc('relay_queue', accessToken);
+    if (queueRes.data) applyStoreData(queueRes.data);
+    cloudStoreOk = true;
+    console.log(`Cloud Firestore loaded: profiles=${profiles.size}, fcmTokens=${fcmTokens.size}, groups=${groups.size}, queuedUsers=${offlineQueue.size}`);
+  } catch (err) {
+    cloudStoreOk = false;
+    console.error('Cloud Firestore load warning:', err?.message);
+  }
+}
+
+async function saveCloudStore() {
+  if (!fcmServiceAccount) return;
+  if (cloudSaveInFlight) {
+    cloudSavePending = true;
+    return;
+  }
+  cloudSaveInFlight = true;
+  try {
+    const accessToken = await getFcmAccessToken();
+    if (!accessToken) {
+      cloudStoreOk = false;
+      return;
+    }
+    const now = Date.now();
+    const coreObj = {
+      profiles: Array.from(profiles.values()).slice(-2000),
+      fcmTokens: Object.fromEntries(fcmTokens.entries()),
+      groups: Array.from(groups.values()).slice(-500),
+    };
+    const prunedQueue = {};
+    for (const [uid, items] of offlineQueue.entries()) {
+      const fresh = items.filter((item) => item && now - (item.ts || 0) < QUEUE_TTL_MS).slice(-100);
+      if (fresh.length > 0) prunedQueue[uid] = fresh;
+    }
+    await firestoreWriteJsonDoc('relay_core', coreObj, accessToken);
+    await firestoreWriteJsonDoc('relay_queue', { offlineQueue: prunedQueue }, accessToken);
+    cloudStoreOk = true;
+  } catch (err) {
+    cloudStoreOk = false;
+    console.error('Cloud Firestore save warning:', err?.message);
+  } finally {
+    cloudSaveInFlight = false;
+    if (cloudSavePending) {
+      cloudSavePending = false;
+      scheduleSave();
+    }
   }
 }
 
@@ -217,19 +357,18 @@ function scheduleSave() {
     saveTimer = null;
     try {
       const data = {
-        profiles: Array.from(profiles.values()).slice(-5000),
+        profiles: Array.from(profiles.values()).slice(-2000),
         fcmTokens: Object.fromEntries(fcmTokens.entries()),
-        groups: Array.from(groups.values()).slice(-1000),
+        groups: Array.from(groups.values()).slice(-500),
         offlineQueue: Object.fromEntries(offlineQueue.entries()),
       };
       fs.writeFileSync(STORE_PATH, JSON.stringify(data), 'utf8');
     } catch {
-      // Ephemeral container filesystem may restrict writes; in-memory still works
+      // Ephemeral container filesystem may restrict writes; Cloud Firestore still persists
     }
-  }, 1500);
+    saveCloudStore().catch(() => {});
+  }, 2500);
 }
-
-loadStore();
 
 function computeExpectedUserId(x25519PubB64, ed25519PubB64) {
   return crypto
@@ -279,6 +418,15 @@ function enqueueOrDeliver(targetUserId, eventObj, queueable = true) {
   }
   if (!queueable) return { deliveredOnline: false };
   const q = offlineQueue.get(targetUserId) || [];
+  // Deduplicate queued messages by msgId (and type) so outbox retries never duplicate notifications
+  if (eventObj.msgId) {
+    const existing = q.find((item) =>
+      item?.payload?.msgId === eventObj.msgId && item?.payload?.type === eventObj.type
+    );
+    if (existing) {
+      return { deliveredOnline: false, queueId: existing.id, alreadyQueued: true };
+    }
+  }
   const queueId = eventObj.queueId || crypto.randomBytes(8).toString('hex');
   const wrapped = { ...eventObj, queueId };
   q.push({ id: queueId, ts: Date.now(), payload: wrapped });
@@ -287,7 +435,7 @@ function enqueueOrDeliver(targetUserId, eventObj, queueable = true) {
   }
   offlineQueue.set(targetUserId, q);
   scheduleSave();
-  return { deliveredOnline: false, queueId };
+  return { deliveredOnline: false, queueId, alreadyQueued: false };
 }
 
 function flushOfflineQueue(userId, ws) {
@@ -301,10 +449,14 @@ function flushOfflineQueue(userId, ws) {
   }
 }
 
-function ackQueuedItem(userId, queueId) {
+function ackQueuedItem(userId, queueId, msgId = '') {
   const q = offlineQueue.get(userId);
   if (!q) return;
-  const next = q.filter((item) => item.id !== queueId);
+  const next = q.filter((item) => {
+    if (queueId && item.id === queueId) return false;
+    if (msgId && item.payload?.msgId === msgId) return false;
+    return true;
+  });
   if (next.length === 0) {
     offlineQueue.delete(userId);
   } else {
@@ -432,7 +584,7 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({
       ok: true,
       service: 'semcall-relay',
-      version: '2.1.0',
+      version: '2.2.0',
       region: REGION,
       uptimeSec: Math.floor(process.uptime()),
       onlineUsers: clients.size,
@@ -440,6 +592,8 @@ const server = http.createServer(async (req, res) => {
       activeGroupCalls: activeGroupCalls.size,
       groups: groups.size,
       fcmConfigured: Boolean(fcmServiceAccount),
+      fcmTokensCount: fcmTokens.size,
+      cloudStoreOk,
     }));
     return;
   }
@@ -448,14 +602,68 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
+      version: '2.2.0',
       serverTimeMs: Date.now(),
       region: REGION,
       wsPath: '/ws',
       supportsBinaryVoice: true,
       supportsGroupCalls: true,
       supportsFcm: Boolean(fcmServiceAccount),
+      cloudStoreOk,
       supportsAiProxy: true,
     }));
+    return;
+  }
+
+  // Signed HTTP background delivery ack (sent by a sleeping phone woken by FCM)
+  if (req.method === 'POST' && pathname === '/api/ack-delivered') {
+    try {
+      const body = await readJsonBody(req, 16 * 1024);
+      const userId = String(body.userId || '').trim();
+      const fromPeerId = String(body.fromPeerId || '').trim();
+      const msgId = String(body.msgId || '').trim();
+      const queueId = String(body.queueId || '').trim();
+      const ts = Number(body.ts || 0);
+      const signature = String(body.signature || '').trim();
+
+      if (!userId || !msgId || !signature || !ts) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Missing ack fields' }));
+        return;
+      }
+      if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Ack timestamp expired' }));
+        return;
+      }
+
+      let edPub = profiles.get(userId)?.ed25519Pub || '';
+      if (!edPub && body.ed25519Pub && body.x25519Pub) {
+        if (computeExpectedUserId(String(body.x25519Pub), String(body.ed25519Pub)) === userId) {
+          edPub = String(body.ed25519Pub);
+        }
+      }
+      if (!edPub || !verifyEd25519Signature(edPub, `semcall-ack:${userId}:${msgId}:${ts}`, signature)) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Invalid ack signature' }));
+        return;
+      }
+
+      ackQueuedItem(userId, queueId, msgId);
+      if (fromPeerId) {
+        enqueueOrDeliver(fromPeerId, {
+          type: 'chat_delivered',
+          from: userId,
+          msgId,
+          ts: Date.now(),
+        }, true);
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: err?.message || 'Bad request' }));
+    }
     return;
   }
 
@@ -675,9 +883,12 @@ wss.on('connection', (ws, req) => {
       sendJson(ws, {
         type: 'auth_ok',
         userId,
+        version: '2.2.0',
         region: REGION,
         serverTimeMs: Date.now(),
         fcmConfigured: Boolean(fcmServiceAccount),
+        fcmTokenRegistered: fcmTokens.has(userId),
+        cloudStoreOk,
       });
 
       flushOfflineQueue(userId, ws);
@@ -704,7 +915,62 @@ wss.on('connection', (ws, req) => {
           fcmTokens.delete(authedUserId);
         }
         scheduleSave();
-        sendJson(ws, { type: 'fcm_registered', ok: true, enabled: tok.length > 10 });
+        sendJson(ws, {
+          type: 'fcm_registered',
+          ok: true,
+          enabled: tok.length > 10,
+          fcmTokenRegistered: fcmTokens.has(authedUserId),
+          fcmConfigured: Boolean(fcmServiceAccount),
+          cloudStoreOk,
+        });
+        break;
+      }
+
+      case 'fcm_test': {
+        sendFcmDataPush(authedUserId, {
+          event: 'fcm_test',
+          ts: String(Date.now()),
+        }, 30).then((pushOk) => {
+          sendJson(ws, {
+            type: 'fcm_test_result',
+            ok: pushOk,
+            hasToken: fcmTokens.has(authedUserId),
+            fcmConfigured: Boolean(fcmServiceAccount),
+            cloudStoreOk,
+          });
+        }).catch(() => {
+          sendJson(ws, {
+            type: 'fcm_test_result',
+            ok: false,
+            hasToken: fcmTokens.has(authedUserId),
+            fcmConfigured: Boolean(fcmServiceAccount),
+            cloudStoreOk,
+          });
+        });
+        break;
+      }
+
+      case 'group_sync': {
+        const list = Array.isArray(msg.groups) ? msg.groups.slice(0, 64) : [];
+        let restored = 0;
+        for (const item of list) {
+          const gid = String(item?.groupId || '').trim().slice(0, 24);
+          if (!gid || !/^grp_[a-zA-Z0-9_-]{6,20}$/.test(gid)) continue;
+          if (groups.has(gid)) continue;
+          const rawMembers = Array.isArray(item.members) ? item.members.slice(0, 32).map(String) : [];
+          if (!rawMembers.includes(authedUserId)) continue;
+          groups.set(gid, {
+            groupId: gid,
+            name: String(item.name || 'Группа').trim().slice(0, 50),
+            adminId: String(item.adminId || authedUserId).slice(0, 24),
+            members: Array.from(new Set(rawMembers)),
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          });
+          restored++;
+        }
+        if (restored > 0) scheduleSave();
+        sendJson(ws, { type: 'group_sync_ok', restored });
         break;
       }
 
@@ -820,7 +1086,7 @@ wss.on('connection', (ws, req) => {
           ts: Number(msg.ts || Date.now()),
         };
         const resDeliver = enqueueOrDeliver(to, payload, true);
-        if (!resDeliver.deliveredOnline) {
+        if (!resDeliver.deliveredOnline && !resDeliver.alreadyQueued) {
           sendFcmDataPush(to, {
             event: 'chat_msg',
             from: authedUserId,
@@ -1129,7 +1395,7 @@ wss.on('connection', (ws, req) => {
           const resDeliver = enqueueOrDeliver(uid, payload, true);
           if (resDeliver.deliveredOnline) {
             deliveredAnyOnline = true;
-          } else {
+          } else if (!resDeliver.alreadyQueued) {
             sendFcmDataPush(uid, {
               event: 'group_msg',
               groupId,
@@ -1481,6 +1747,12 @@ setInterval(() => {
   if (queueDirty) scheduleSave();
 }, 30000);
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`SemCall Relay v2.1.0 listening on :${PORT} (region=${REGION}, fcm=${Boolean(fcmServiceAccount)})`);
-});
+async function startServer() {
+  loadStore();
+  await loadCloudStore();
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`SemCall Relay v2.2.0 listening on :${PORT} (region=${REGION}, fcm=${Boolean(fcmServiceAccount)}, cloudStore=${cloudStoreOk})`);
+  });
+}
+
+startServer();
