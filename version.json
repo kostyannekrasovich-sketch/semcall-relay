@@ -1,9 +1,9 @@
 {
-    "versionCode":  14,
-    "versionName":  "2.2.1",
-    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.2.1/SemCall.apk",
-    "sha256":  "ab74d419691e71b15e5f0660f8eee755dcad45333053be2ad571918e0498e556",
-    "sizeBytes":  5586555,
-    "changelog":  "Новая неоновая иконка приложения SemCall + 3 доп. оптимизации фона (авто-сон сокета после фоновых инвайтов, точный WakeLock для ack доставки, защита от дублей звука и 5x меньше пингов).",
-    "releasedAt":  "2026-12-19T17:16:20Z"
+    "versionCode":  15,
+    "versionName":  "2.2.2",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.2.2/SemCall.apk",
+    "sha256":  "c06df8676ba2ed8e461874b1f7ecc9d01de731c20f0b06f09fc8c96239e15aaf",
+    "sizeBytes":  5587795,
+    "changelog":  "Самовосстановление звонков при кратковременных обрывах сети/смене Wi-Fi↔4G/VPN (25 сек без сброса) и полная защита от зависших звонков («занято»).",
+    "releasedAt":  "2026-12-20T03:33:10Z"
 }

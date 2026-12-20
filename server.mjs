@@ -231,9 +231,71 @@ const clients = new Map();          // userId -> { ws, userId, x25519Pub, ed2551
 const profiles = new Map();         // userId -> { userId, x25519Pub, ed25519Pub, displayName, countryCode, updatedAt }
 const fcmTokens = new Map();        // userId -> fcmTokenString
 const offlineQueue = new Map();     // userId -> Array<{ id, ts, payload }>
-const activeCalls = new Map();      // callId16 -> { callId, a, b, createdAt, lastFrameAt }
+const activeCalls = new Map();      // callId16 -> { callId, a, b, accepted, createdAt, lastFrameAt }
 const groups = new Map();           // groupId -> { groupId, name, adminId, members: [userId...], createdAt, updatedAt }
 const activeGroupCalls = new Map(); // callId16 -> { callId, groupId, msgId, initiatorId, initiatorName, participants: Map(uid -> {userId, displayName, muted}), hadTwoOrMore, createdAt, lastFrameAt }
+const CALL_RECONNECT_GRACE_MS = 25_000;
+const RING_RECONNECT_GRACE_MS = 15_000;
+const callDisconnectTimers = new Map();      // "${callId}:${userId}" -> Timeout
+const groupCallDisconnectTimers = new Map(); // "${callId}:${userId}" -> Timeout
+
+function clearAllTimersForCall(callId) {
+  const prefix = `${callId}:`;
+  for (const [k, t] of callDisconnectTimers.entries()) {
+    if (k.startsWith(prefix)) {
+      clearTimeout(t);
+      callDisconnectTimers.delete(k);
+    }
+  }
+}
+
+function clearGroupCallTimer(callId, userId) {
+  const key = `${callId}:${userId}`;
+  const t = groupCallDisconnectTimers.get(key);
+  if (t) {
+    clearTimeout(t);
+    groupCallDisconnectTimers.delete(key);
+  }
+}
+
+function clearAllTimersForGroupCall(callId) {
+  const prefix = `${callId}:`;
+  for (const [k, t] of groupCallDisconnectTimers.entries()) {
+    if (k.startsWith(prefix)) {
+      clearTimeout(t);
+      groupCallDisconnectTimers.delete(k);
+    }
+  }
+}
+
+function resumeCallsForUser(userId, ws) {
+  const suffix = `:${userId}`;
+  for (const [k, t] of callDisconnectTimers.entries()) {
+    if (k.endsWith(suffix)) {
+      clearTimeout(t);
+      callDisconnectTimers.delete(k);
+    }
+  }
+  const now = Date.now();
+  for (const [cid, session] of activeCalls.entries()) {
+    if (session.a === userId || session.b === userId) {
+      session.lastFrameAt = now;
+      const peerId = session.a === userId ? session.b : session.a;
+      const peerReconnecting = callDisconnectTimers.has(`${cid}:${peerId}`);
+      sendJson(ws, { type: 'call_resumed', callId: cid, peerReconnecting, ts: now });
+      const peer = clients.get(peerId);
+      if (peer && peer.ws.readyState === 1) {
+        sendJson(peer.ws, { type: 'call_resumed', callId: cid, from: userId, peerReconnecting: false, ts: now });
+      }
+    }
+  }
+  for (const [k, t] of groupCallDisconnectTimers.entries()) {
+    if (k.endsWith(suffix)) {
+      clearTimeout(t);
+      groupCallDisconnectTimers.delete(k);
+    }
+  }
+}
 
 function applyStoreData(raw) {
   if (!raw || typeof raw !== 'object') return;
@@ -522,6 +584,7 @@ function broadcastGroupCallState(gc, status = 'active', sendPush = false) {
 }
 
 function removeUserFromGroupCall(gc, userId) {
+  clearGroupCallTimer(gc.callId, userId);
   if (!gc.participants.has(userId)) return;
   gc.participants.delete(userId);
 
@@ -529,6 +592,7 @@ function removeUserFromGroupCall(gc, userId) {
   // Once call had >= 2 participants and drops below 2, or reaches 0 participants -> end call.
   const shouldEnd = gc.participants.size === 0 || (gc.hadTwoOrMore && gc.participants.size < 2);
   if (shouldEnd) {
+    clearAllTimersForGroupCall(gc.callId);
     activeGroupCalls.delete(gc.callId);
     broadcastGroupCallState(gc, 'ended', false);
   } else {
@@ -584,7 +648,7 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({
       ok: true,
       service: 'semcall-relay',
-      version: '2.2.0',
+      version: '2.2.2',
       region: REGION,
       uptimeSec: Math.floor(process.uptime()),
       onlineUsers: clients.size,
@@ -602,7 +666,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      version: '2.2.0',
+      version: '2.2.2',
       serverTimeMs: Date.now(),
       region: REGION,
       wsPath: '/ws',
@@ -762,6 +826,7 @@ wss.on('connection', (ws, req) => {
   let authedUserId = null;
   let wsJsonCount = 0;
   let wsJsonWindowReset = Date.now() + 60_000;
+  let lastDeadCallNoticeAt = 0;
 
   sendJson(ws, {
     type: 'challenge',
@@ -787,11 +852,15 @@ wss.on('connection', (ws, req) => {
 
       if (magic === VOICE_FRAME_MAGIC) {
         const session = activeCalls.get(callId);
-        if (!session) return;
-        let targetId = null;
-        if (session.a === authedUserId) targetId = session.b;
-        else if (session.b === authedUserId) targetId = session.a;
-        else return;
+        if (!session || (session.a !== authedUserId && session.b !== authedUserId)) {
+          const now = Date.now();
+          if (now - lastDeadCallNoticeAt > 1500) {
+            lastDeadCallNoticeAt = now;
+            sendJson(ws, { type: 'call_hangup', callId, reason: 'call_not_found', ts: now });
+          }
+          return;
+        }
+        const targetId = session.a === authedUserId ? session.b : session.a;
         session.lastFrameAt = Date.now();
         const target = clients.get(targetId);
         if (target && target.ws.readyState === 1) {
@@ -802,7 +871,14 @@ wss.on('connection', (ws, req) => {
 
       if (magic === GROUP_VOICE_FRAME_MAGIC) {
         const gc = activeGroupCalls.get(callId);
-        if (!gc || !gc.participants.has(authedUserId)) return;
+        if (!gc || !gc.participants.has(authedUserId)) {
+          const now = Date.now();
+          if (now - lastDeadCallNoticeAt > 1500) {
+            lastDeadCallNoticeAt = now;
+            sendJson(ws, { type: 'call_hangup', callId, isGroupCall: true, reason: 'call_not_found', ts: now });
+          }
+          return;
+        }
         gc.lastFrameAt = Date.now();
         for (const peerId of gc.participants.keys()) {
           if (peerId === authedUserId) continue;
@@ -883,13 +959,15 @@ wss.on('connection', (ws, req) => {
       sendJson(ws, {
         type: 'auth_ok',
         userId,
-        version: '2.2.0',
+        version: '2.2.2',
         region: REGION,
         serverTimeMs: Date.now(),
         fcmConfigured: Boolean(fcmServiceAccount),
         fcmTokenRegistered: fcmTokens.has(userId),
         cloudStoreOk,
       });
+
+      resumeCallsForUser(userId, ws);
 
       flushOfflineQueue(userId, ws);
 
@@ -1563,10 +1641,32 @@ wss.on('connection', (ws, req) => {
           sendJson(ws, { type: 'error', code: 'CALL_ID_CONFLICT', callId: rawCallId });
           break;
         }
+        // Supersede any stale/reconnecting prior call between the same pair so redial never hits "busy"
+        for (const [oldCid, oldSess] of activeCalls.entries()) {
+          if (oldCid === rawCallId) continue;
+          const sameCallerToPeer = oldSess.a === authedUserId && oldSess.b === to;
+          const staleReverseCall = oldSess.b === authedUserId && oldSess.a === to &&
+            (oldSess.accepted || callDisconnectTimers.has(`${oldCid}:${to}`));
+          if (sameCallerToPeer || staleReverseCall) {
+            clearAllTimersForCall(oldCid);
+            activeCalls.delete(oldCid);
+            const peerClient = clients.get(to);
+            if (peerClient && peerClient.ws.readyState === 1) {
+              sendJson(peerClient.ws, {
+                type: 'call_hangup',
+                callId: oldCid,
+                from: authedUserId,
+                reason: 'superseded_by_new_call',
+                ts: Date.now(),
+              });
+            }
+          }
+        }
         activeCalls.set(rawCallId, {
           callId: rawCallId,
           a: authedUserId,
           b: to,
+          accepted: Boolean(existingCall?.accepted),
           createdAt: existingCall?.createdAt || Date.now(),
           lastFrameAt: Date.now(),
         });
@@ -1618,6 +1718,7 @@ wss.on('connection', (ws, req) => {
         // Security: only the intended callee (session.b) may accept this call
         if (session.b !== authedUserId) break;
         const peerId = session.a;
+        session.accepted = true;
         session.lastFrameAt = Date.now();
         enqueueOrDeliver(peerId, {
           type: 'call_accepted',
@@ -1662,12 +1763,63 @@ wss.on('connection', (ws, req) => {
         break;
       }
 
+      case 'call_check': {
+        const callId = String(msg.callId || '').trim();
+        const isGroup = Boolean(msg.isGroupCall);
+        if (!callId) break;
+        if (isGroup) {
+          const gc = activeGroupCalls.get(callId);
+          if (gc) {
+            const group = groups.get(gc.groupId);
+            if (group && group.members.includes(authedUserId)) {
+              clearGroupCallTimer(callId, authedUserId);
+              if (!gc.participants.has(authedUserId)) {
+                gc.participants.set(authedUserId, {
+                  userId: authedUserId,
+                  displayName: me?.displayName || 'Участник',
+                  muted: Boolean(msg.muted),
+                });
+                if (gc.participants.size >= 2) gc.hadTwoOrMore = true;
+                gc.lastFrameAt = Date.now();
+                broadcastGroupCallState(gc, 'active', false);
+              } else {
+                gc.lastFrameAt = Date.now();
+                sendJson(ws, serializeGroupCallState(gc, 'active'));
+              }
+            } else {
+              sendJson(ws, { type: 'call_hangup', callId, reason: 'call_not_found', ts: Date.now() });
+            }
+          } else {
+            sendJson(ws, { type: 'call_hangup', callId, reason: 'call_not_found', ts: Date.now() });
+          }
+          break;
+        }
+        const session = activeCalls.get(callId);
+        if (!session || (session.a !== authedUserId && session.b !== authedUserId)) {
+          sendJson(ws, { type: 'call_hangup', callId, reason: 'call_not_found', ts: Date.now() });
+          break;
+        }
+        const peerId = session.a === authedUserId ? session.b : session.a;
+        const peerOnline = Boolean(clients.get(peerId)?.ws?.readyState === 1);
+        const peerReconnecting = callDisconnectTimers.has(`${callId}:${peerId}`);
+        if (session.accepted && !peerOnline && !peerReconnecting) {
+          clearAllTimersForCall(callId);
+          activeCalls.delete(callId);
+          sendJson(ws, { type: 'call_hangup', callId, reason: 'peer_disconnected', ts: Date.now() });
+        } else {
+          session.lastFrameAt = Date.now();
+          sendJson(ws, { type: 'call_alive', callId, peerOnline, peerReconnecting, ts: Date.now() });
+        }
+        break;
+      }
+
       case 'call_reject':
       case 'call_hangup': {
         const callId = String(msg.callId || '');
         const session = activeCalls.get(callId);
         if (!session || (session.a !== authedUserId && session.b !== authedUserId)) break;
         const peerId = session.a === authedUserId ? session.b : session.a;
+        clearAllTimersForCall(callId);
         activeCalls.delete(callId);
         enqueueOrDeliver(peerId, {
           type: msg.type,
@@ -1688,27 +1840,61 @@ wss.on('connection', (ws, req) => {
     clearTimeout(authTimer);
     if (!authedUserId) return;
     const current = clients.get(authedUserId);
+    if (current && current.ws !== ws) {
+      // Newer socket already authenticated for this user; never touch active calls!
+      return;
+    }
     if (current && current.ws === ws) {
       clients.delete(authedUserId);
     }
-    // Terminate any 1-on-1 active call where this user disconnected
+    // Give brief reconnect grace period instead of immediately killing active 1-on-1 calls
+    const userIdClosed = authedUserId;
     for (const [cid, session] of activeCalls.entries()) {
-      if (session.a === authedUserId || session.b === authedUserId) {
-        const peerId = session.a === authedUserId ? session.b : session.a;
-        activeCalls.delete(cid);
-        enqueueOrDeliver(peerId, {
-          type: 'call_hangup',
-          callId: cid,
-          from: authedUserId,
-          reason: 'peer_disconnected',
-          ts: Date.now(),
-        }, false);
+      if (session.a === userIdClosed || session.b === userIdClosed) {
+        const peerId = session.a === userIdClosed ? session.b : session.a;
+        const timerKey = `${cid}:${userIdClosed}`;
+        if (callDisconnectTimers.has(timerKey)) continue;
+        if (session.accepted) {
+          enqueueOrDeliver(peerId, {
+            type: 'call_reconnecting',
+            callId: cid,
+            from: userIdClosed,
+            graceSec: Math.round(CALL_RECONNECT_GRACE_MS / 1000),
+            ts: Date.now(),
+          }, false);
+        }
+        const graceMs = session.accepted ? CALL_RECONNECT_GRACE_MS : RING_RECONNECT_GRACE_MS;
+        const t = setTimeout(() => {
+          callDisconnectTimers.delete(timerKey);
+          if (clients.has(userIdClosed)) return;
+          if (!activeCalls.has(cid)) return;
+          clearAllTimersForCall(cid);
+          activeCalls.delete(cid);
+          enqueueOrDeliver(peerId, {
+            type: 'call_hangup',
+            callId: cid,
+            from: userIdClosed,
+            reason: 'peer_disconnected',
+            ts: Date.now(),
+          }, false);
+        }, graceMs);
+        callDisconnectTimers.set(timerKey, t);
       }
     }
-    // Leave any active group call cleanly (respects >= 2 remaining rule!)
+    // Give brief reconnect grace period for active group calls as well
     for (const gc of Array.from(activeGroupCalls.values())) {
-      if (gc.participants.has(authedUserId)) {
-        removeUserFromGroupCall(gc, authedUserId);
+      if (gc.participants.has(userIdClosed)) {
+        const timerKey = `${gc.callId}:${userIdClosed}`;
+        if (groupCallDisconnectTimers.has(timerKey)) continue;
+        const t = setTimeout(() => {
+          groupCallDisconnectTimers.delete(timerKey);
+          if (clients.has(userIdClosed)) return;
+          const liveGc = activeGroupCalls.get(gc.callId);
+          if (liveGc && liveGc.participants.has(userIdClosed)) {
+            removeUserFromGroupCall(liveGc, userIdClosed);
+          }
+        }, CALL_RECONNECT_GRACE_MS);
+        groupCallDisconnectTimers.set(timerKey, t);
       }
     }
   });
@@ -1719,13 +1905,18 @@ setInterval(() => {
   const now = Date.now();
   for (const [cid, session] of activeCalls.entries()) {
     if (now - session.lastFrameAt > 5 * 60 * 1000) {
+      clearAllTimersForCall(cid);
       activeCalls.delete(cid);
+      const expiredPayload = { type: 'call_hangup', callId: cid, reason: 'session_expired', ts: now };
+      enqueueOrDeliver(session.a, expiredPayload, false);
+      enqueueOrDeliver(session.b, expiredPayload, false);
     }
   }
   for (const [cid, gc] of Array.from(activeGroupCalls.entries())) {
     const waitingTooLong = !gc.hadTwoOrMore && (now - gc.createdAt > 2 * 60 * 1000);
     const silentTooLong = now - gc.lastFrameAt > 10 * 60 * 1000;
     if (waitingTooLong || silentTooLong) {
+      clearAllTimersForGroupCall(cid);
       activeGroupCalls.delete(cid);
       broadcastGroupCallState(gc, 'ended', false);
     }
