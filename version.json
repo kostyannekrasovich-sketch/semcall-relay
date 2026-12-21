@@ -1,9 +1,9 @@
 {
-    "versionCode":  17,
-    "versionName":  "2.3.1",
-    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.3.1/SemCall.apk",
-    "sha256":  "09aad29b12df66ea7f72c19d7b0d42964949509cd83d4d2f8d6db0a2f4637f21",
-    "sizeBytes":  5569043,
-    "changelog":  "Исправлена светлая тема: отдельные светлые стеклянные карточки, парящая нижняя капсула, читаемый тёмный текст и высокий контраст на всех экранах.",
-    "releasedAt":  "2026-12-21T05:24:34Z"
+    "versionCode":  18,
+    "versionName":  "2.3.2",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.3.2/SemCall.apk",
+    "sha256":  "df8b9395814dc51c67346f91a728804457e75c2ac10a777cc55772448cf69f0e",
+    "sizeBytes":  5570503,
+    "changelog":  "Исправлен главный баг Google FCM push-уведомлений (зарезервированный ключ from -\u003e senderId), защита токенов от удаления, нативный звук и всплывающие уведомления как в Telegram, WS-heartbeat 20с и автозапуск OEM.",
+    "releasedAt":  "2026-12-21T05:30:25Z"
 }

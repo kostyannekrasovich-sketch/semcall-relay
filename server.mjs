@@ -9,7 +9,9 @@ const REGION = process.env.SEMCALL_REGION || 'EU-Global';
 const STORE_PATH = process.env.SEMCALL_STORE_PATH || path.join(process.env.TMPDIR || '/tmp', 'semcall_relay_store.json');
 const MAX_QUEUE_PER_USER = 250;
 const QUEUE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-const INACTIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days: auto-prune abandoned accounts & groups
+const INACTIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days: auto-prune abandoned groups & inactive profiles
+const FCM_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days: keep push tokens for quiet contacts unless FCM says UNREGISTERED
+const FCM_RESERVED_KEYS = new Set(['from', 'message_type', 'collapse_key', 'notification']);
 const VOICE_FRAME_MAGIC = 0xA1;
 const GROUP_VOICE_FRAME_MAGIC = 0xA2;
 const VOICE_HEADER_LEN = 17; // 1 byte magic + 16 bytes callId ASCII/hex
@@ -171,6 +173,34 @@ async function firestoreWriteJsonDoc(docName, obj, accessToken) {
   if (!resp.ok) throw new Error(`Firestore PATCH ${docName} HTTP ${resp.status}`);
 }
 
+function sanitizeFcmData(dataMap) {
+  const clean = {};
+  for (const [rawKey, v] of Object.entries(dataMap || {})) {
+    if (v === undefined || v === null) continue;
+    // CRITICAL: Google FCM HTTP v1 rejects reserved key "from" with HTTP 400 INVALID_ARGUMENT!
+    const key = rawKey === 'from' ? 'senderId' : rawKey;
+    const lower = key.toLowerCase();
+    if (FCM_RESERVED_KEYS.has(lower) || lower.startsWith('google.') || lower.startsWith('gcm.')) {
+      continue;
+    }
+    clean[key] = typeof v === 'string' ? v : JSON.stringify(v);
+  }
+  return clean;
+}
+
+function fitFcmDataPayload(cleanData, maxBytes) {
+  if (Buffer.byteLength(JSON.stringify(cleanData), 'utf8') <= maxBytes) {
+    return cleanData;
+  }
+  // Exceeds FCM limit (4096B token / 2048B topic): strip ciphertext/nonce and signal client to pull from queue
+  const slim = { ...cleanData, truncated: '1' };
+  delete slim.ciphertext;
+  delete slim.nonce;
+  delete slim.ephemeralPub;
+  delete slim.ephemeralSig;
+  return slim;
+}
+
 async function sendFcmPayload(messageBody, accessToken) {
   const url = `https://fcm.googleapis.com/v1/projects/${fcmServiceAccount.projectId}/messages:send`;
   const resp = await fetchWithTimeout(url, {
@@ -181,11 +211,14 @@ async function sendFcmPayload(messageBody, accessToken) {
     },
     body: JSON.stringify({ message: messageBody }),
   }, 6000);
-  if (resp.ok) return { ok: true, invalidToken: false };
+  if (resp.ok) return { ok: true, invalidToken: false, status: resp.status };
   const txt = await resp.text().catch(() => '');
-  const invalidToken = (resp.status === 404 || resp.status === 400) &&
-    (txt.includes('UNREGISTERED') || txt.includes('INVALID_ARGUMENT'));
-  return { ok: false, invalidToken, status: resp.status };
+  const targetKind = messageBody.token ? 'token' : `topic:${messageBody.topic}`;
+  console.error(`[FCM ERROR] status=${resp.status} target=${targetKind} event=${messageBody?.data?.event || '?'} body=${txt.slice(0, 400)}`);
+  // ONLY delete a stored token on genuine unregistered/invalid-token errors, NEVER on generic payload INVALID_ARGUMENT!
+  const isUnregistered = resp.status === 404 && txt.includes('UNREGISTERED');
+  const isBadToken = resp.status === 400 && txt.toLowerCase().includes('registration token');
+  return { ok: false, invalidToken: isUnregistered || isBadToken, status: resp.status, errorText: txt };
 }
 
 async function sendFcmDataPush(targetUserId, dataMap, ttlSec = 60) {
@@ -193,13 +226,7 @@ async function sendFcmDataPush(targetUserId, dataMap, ttlSec = 60) {
   const accessToken = await getFcmAccessToken();
   if (!accessToken) return false;
 
-  // FCM data values must all be strings
-  const cleanData = {};
-  for (const [k, v] of Object.entries(dataMap)) {
-    if (v !== undefined && v !== null) {
-      cleanData[k] = typeof v === 'string' ? v : JSON.stringify(v);
-    }
-  }
+  const cleanData = sanitizeFcmData(dataMap);
   const androidCfg = {
     priority: 'HIGH',
     ttl: `${ttlSec}s`,
@@ -208,21 +235,25 @@ async function sendFcmDataPush(targetUserId, dataMap, ttlSec = 60) {
   try {
     const token = fcmTokens.get(targetUserId);
     if (token) {
-      const res = await sendFcmPayload({ token, data: cleanData, android: androidCfg }, accessToken);
+      const tokenData = fitFcmDataPayload(cleanData, 3400);
+      const res = await sendFcmPayload({ token, data: tokenData, android: androidCfg }, accessToken);
       if (res.ok) return true;
       if (res.invalidToken) {
+        console.warn(`[FCM] Deleting unregistered token for user=${targetUserId}`);
         fcmTokens.delete(targetUserId);
         scheduleSave();
       }
     }
-    // Topic fallback: delivers even if direct registration token was lost or rotated!
+    // Topic fallback (limit 2048 bytes): delivers even if direct registration token was rotated
+    const topicData = fitFcmDataPayload(cleanData, 1700);
     const topicRes = await sendFcmPayload({
       topic: `sc_u_${targetUserId}`,
-      data: cleanData,
+      data: topicData,
       android: androidCfg,
     }, accessToken);
     return topicRes.ok;
-  } catch {
+  } catch (err) {
+    console.error(`[FCM EXCEPTION] user=${targetUserId} event=${cleanData.event || '?'}:`, err?.message || err);
     return false;
   }
 }
@@ -239,6 +270,34 @@ const CALL_RECONNECT_GRACE_MS = 25_000;
 const RING_RECONNECT_GRACE_MS = 15_000;
 const callDisconnectTimers = new Map();      // "${callId}:${userId}" -> Timeout
 const groupCallDisconnectTimers = new Map(); // "${callId}:${userId}" -> Timeout
+const pendingDeliveryPushTimers = new Map(); // "${targetUserId}:${msgId}" -> Timeout
+
+function cancelPendingDeliveryPush(targetUserId, msgId) {
+  if (!targetUserId || !msgId) return;
+  const key = `${targetUserId}:${msgId}`;
+  const t = pendingDeliveryPushTimers.get(key);
+  if (t) {
+    clearTimeout(t);
+    pendingDeliveryPushTimers.delete(key);
+  }
+}
+
+function scheduleFallbackFcmPush(targetUserId, msgId, fcmData, ttlSec = 86400, delayMs = 3500) {
+  const key = `${targetUserId}:${msgId}`;
+  cancelPendingDeliveryPush(targetUserId, msgId);
+  const t = setTimeout(() => {
+    pendingDeliveryPushTimers.delete(key);
+    // Still unacked in offlineQueue -> socket was likely half-open / sleeping; fire FCM push now!
+    const q = offlineQueue.get(targetUserId) || [];
+    const stillWaiting = q.some((item) => item?.payload?.msgId === msgId);
+    if (stillWaiting) {
+      sendFcmDataPush(targetUserId, fcmData, ttlSec).catch((err) => {
+        console.error('[FCM fallback error]:', err?.message || err);
+      });
+    }
+  }, delayMs);
+  pendingDeliveryPushTimers.set(key, t);
+}
 
 function clearAllTimersForCall(callId) {
   const prefix = `${callId}:`;
@@ -370,7 +429,10 @@ function pruneInactiveEntities(now = Date.now()) {
     if (offlineQueue.has(uid)) continue;
 
     profiles.delete(uid);
-    fcmTokens.delete(uid);
+    // Keep FCM tokens longer (90 days) so quiet relatives still receive push notifications!
+    if (now - lastActive > FCM_TOKEN_TTL_MS) {
+      fcmTokens.delete(uid);
+    }
     prunedAccounts++;
 
     // Remove pruned user from any groups they left abandoned
@@ -388,15 +450,7 @@ function pruneInactiveEntities(now = Date.now()) {
     }
   }
 
-  // 2. Prune orphan FCM tokens whose profile no longer exists
-  for (const uid of Array.from(fcmTokens.keys())) {
-    if (!profiles.has(uid) && !clients.has(uid)) {
-      fcmTokens.delete(uid);
-      prunedAccounts++;
-    }
-  }
-
-  // 3. Prune inactive groups (> 7 days with zero messages/edits/calls)
+  // 2. Prune groups inactive for > 7 days (zero messages/edits/calls)
   for (const [gid, g] of Array.from(groups.entries())) {
     if (findActiveCallForGroup(gid)) continue;
     const lastActive = Number(g.updatedAt || g.createdAt || 0);
@@ -581,14 +635,62 @@ function flushOfflineQueue(userId, ws) {
   }
 }
 
+/**
+ * Guaranteed delivery helper for chat & group messages:
+ * ALWAYS persists into offlineQueue first (deduplicated by msgId) and ALSO attempts
+ * immediate WebSocket delivery with queueId attached. If the socket was half-open /
+ * zombie behind Cloudflare/Render, the message stays safe in offlineQueue until ACK!
+ */
+function enqueueGuaranteed(targetUserId, eventObj) {
+  const q = offlineQueue.get(targetUserId) || [];
+  let queueId = '';
+  let alreadyQueued = false;
+  let wrapped = null;
+
+  if (eventObj.msgId) {
+    const existing = q.find((item) =>
+      item?.payload?.msgId === eventObj.msgId && item?.payload?.type === eventObj.type
+    );
+    if (existing) {
+      queueId = existing.id;
+      alreadyQueued = true;
+      wrapped = existing.payload;
+    }
+  }
+  if (!wrapped) {
+    queueId = eventObj.queueId || crypto.randomBytes(8).toString('hex');
+    wrapped = { ...eventObj, queueId };
+    q.push({ id: queueId, ts: Date.now(), payload: wrapped });
+    if (q.length > MAX_QUEUE_PER_USER) {
+      q.splice(0, q.length - MAX_QUEUE_PER_USER);
+    }
+    offlineQueue.set(targetUserId, q);
+    scheduleSave();
+  }
+
+  const peer = clients.get(targetUserId);
+  const deliveredOnline = Boolean(peer && sendJson(peer.ws, wrapped));
+  return { deliveredOnline, queueId, alreadyQueued };
+}
+
 function ackQueuedItem(userId, queueId, msgId = '') {
   const q = offlineQueue.get(userId);
-  if (!q) return;
+  if (!q) {
+    if (msgId) cancelPendingDeliveryPush(userId, msgId);
+    return;
+  }
   const next = q.filter((item) => {
-    if (queueId && item.id === queueId) return false;
-    if (msgId && item.payload?.msgId === msgId) return false;
+    const matchQueue = Boolean(queueId && item.id === queueId);
+    const matchMsg = Boolean(msgId && item.payload?.msgId === msgId);
+    if (matchQueue || matchMsg) {
+      if (item.payload?.msgId) {
+        cancelPendingDeliveryPush(userId, item.payload.msgId);
+      }
+      return false;
+    }
     return true;
   });
+  if (msgId) cancelPendingDeliveryPush(userId, msgId);
   if (next.length === 0) {
     offlineQueue.delete(userId);
   } else {
@@ -718,7 +820,7 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({
       ok: true,
       service: 'semcall-relay',
-      version: '2.3.0',
+      version: '2.3.2',
       region: REGION,
       uptimeSec: Math.floor(process.uptime()),
       onlineUsers: clients.size,
@@ -738,7 +840,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      version: '2.3.0',
+      version: '2.3.2',
       serverTimeMs: Date.now(),
       region: REGION,
       wsPath: '/ws',
@@ -889,6 +991,10 @@ const wss = new WebSocketServer({
 });
 
 wss.on('connection', (ws, req) => {
+  ws.isAlive = true;
+  ws.on('pong', () => {
+    ws.isAlive = true;
+  });
   if (req.socket) {
     req.socket.setNoDelay(true);
     req.socket.setKeepAlive(true, 15000);
@@ -1031,7 +1137,7 @@ wss.on('connection', (ws, req) => {
       sendJson(ws, {
         type: 'auth_ok',
         userId,
-        version: '2.3.0',
+        version: '2.3.2',
         region: REGION,
         serverTimeMs: Date.now(),
         fcmConfigured: Boolean(fcmServiceAccount),
@@ -1188,14 +1294,14 @@ wss.on('connection', (ws, req) => {
         if (!resDeliver.deliveredOnline) {
           sendFcmDataPush(to, {
             event: 'friend_invite',
-            from: authedUserId,
+            senderId: authedUserId,
             fromName: me.displayName,
             fromCountry: me.countryCode,
             fromX25519Pub: me.x25519Pub,
             fromEd25519Pub: me.ed25519Pub,
             inviteId: payload.inviteId,
             ts: String(payload.ts),
-          }, 86400).catch(() => {});
+          }, 86400).catch((e) => console.error('[FCM invite err]:', e?.message));
         }
         sendJson(ws, { type: 'invite_sent', to, inviteId: payload.inviteId, online: resDeliver.deliveredOnline });
         break;
@@ -1219,9 +1325,9 @@ wss.on('connection', (ws, req) => {
         if (!resDeliver.deliveredOnline && payload.accepted) {
           sendFcmDataPush(to, {
             event: 'friend_accepted',
-            from: authedUserId,
+            senderId: authedUserId,
             fromName: me.displayName,
-          }, 86400).catch(() => {});
+          }, 86400).catch((e) => console.error('[FCM accept err]:', e?.message));
         }
         break;
       }
@@ -1238,19 +1344,23 @@ wss.on('connection', (ws, req) => {
           seq: Number(msg.seq || 0),
           ts: Number(msg.ts || Date.now()),
         };
-        const resDeliver = enqueueOrDeliver(to, payload, true);
+        const resDeliver = enqueueGuaranteed(to, payload);
+        const fcmData = {
+          event: 'chat_msg',
+          senderId: authedUserId,
+          fromName: me?.displayName || 'Контакт',
+          msgId: payload.msgId,
+          ciphertext: payload.ciphertext,
+          nonce: payload.nonce,
+          seq: String(payload.seq),
+          ts: String(payload.ts),
+          queueId: resDeliver.queueId || '',
+        };
         if (!resDeliver.deliveredOnline && !resDeliver.alreadyQueued) {
-          sendFcmDataPush(to, {
-            event: 'chat_msg',
-            from: authedUserId,
-            fromName: me?.displayName || 'Контакт',
-            msgId: payload.msgId,
-            ciphertext: payload.ciphertext,
-            nonce: payload.nonce,
-            seq: String(payload.seq),
-            ts: String(payload.ts),
-            queueId: resDeliver.queueId || '',
-          }, 86400).catch(() => {});
+          sendFcmDataPush(to, fcmData, 86400).catch((e) => console.error('[FCM chat err]:', e?.message));
+        } else if (resDeliver.deliveredOnline && !resDeliver.alreadyQueued) {
+          // Anti-zombie WebSocket safety: if recipient does not ACK within 3.5s, wake via FCM!
+          scheduleFallbackFcmPush(to, payload.msgId, fcmData, 86400, 3500);
         }
         sendJson(ws, {
           type: 'chat_sent',
@@ -1264,10 +1374,13 @@ wss.on('connection', (ws, req) => {
       case 'chat_delivered': {
         const to = String(msg.to || '').trim();
         if (!to || !msg.msgId) break;
+        const mid = String(msg.msgId);
+        // Recipient confirmed delivery -> remove from offlineQueue and cancel fallback FCM push
+        ackQueuedItem(authedUserId, '', mid);
         enqueueOrDeliver(to, {
           type: 'chat_delivered',
           from: authedUserId,
-          msgId: String(msg.msgId),
+          msgId: mid,
           ts: Date.now(),
         }, true);
         break;
@@ -1546,23 +1659,27 @@ wss.on('connection', (ws, req) => {
         let deliveredAnyOnline = false;
         for (const uid of group.members) {
           if (uid === authedUserId) continue;
-          const resDeliver = enqueueOrDeliver(uid, payload, true);
+          const resDeliver = enqueueGuaranteed(uid, payload);
+          const groupFcmData = {
+            event: 'group_msg',
+            groupId,
+            groupName: group.name,
+            senderId: authedUserId,
+            fromName: payload.fromName,
+            msgId: payload.msgId,
+            ciphertext: payload.ciphertext,
+            nonce: payload.nonce,
+            seq: String(payload.seq),
+            ts: String(payload.ts),
+            queueId: resDeliver.queueId || '',
+          };
           if (resDeliver.deliveredOnline) {
             deliveredAnyOnline = true;
+            if (!resDeliver.alreadyQueued) {
+              scheduleFallbackFcmPush(uid, payload.msgId, groupFcmData, 86400, 3500);
+            }
           } else if (!resDeliver.alreadyQueued) {
-            sendFcmDataPush(uid, {
-              event: 'group_msg',
-              groupId,
-              groupName: group.name,
-              from: authedUserId,
-              fromName: payload.fromName,
-              msgId: payload.msgId,
-              ciphertext: payload.ciphertext,
-              nonce: payload.nonce,
-              seq: String(payload.seq),
-              ts: String(payload.ts),
-              queueId: resDeliver.queueId || '',
-            }, 86400).catch(() => {});
+            sendFcmDataPush(uid, groupFcmData, 86400).catch((e) => console.error('[FCM group err]:', e?.message));
           }
         }
         sendJson(ws, {
@@ -1762,26 +1879,24 @@ wss.on('connection', (ws, req) => {
           ts: Date.now(),
         };
         const resDeliver = enqueueOrDeliver(to, incomingPayload, false);
-        if (!resDeliver.deliveredOnline) {
-          // Wake sleeping peer instantly via high-priority FCM push!
-          sendFcmDataPush(to, {
-            event: 'call_incoming',
-            callId: rawCallId,
-            from: authedUserId,
-            fromName: me.displayName,
-            fromCountry: me.countryCode,
-            ephemeralPub: incomingPayload.ephemeralPub,
-            ephemeralSig: incomingPayload.ephemeralSig,
-            codecProfile: incomingPayload.codecProfile ? JSON.stringify(incomingPayload.codecProfile) : '',
-            ts: String(incomingPayload.ts),
-          }, 35).catch(() => {});
-        }
+        // Always send high-priority FCM push in parallel for incoming calls (handles zombie WS too; client deduplicates by callId!)
+        sendFcmDataPush(to, {
+          event: 'call_incoming',
+          callId: rawCallId,
+          senderId: authedUserId,
+          fromName: me.displayName,
+          fromCountry: me.countryCode,
+          ephemeralPub: incomingPayload.ephemeralPub,
+          ephemeralSig: incomingPayload.ephemeralSig,
+          codecProfile: incomingPayload.codecProfile ? JSON.stringify(incomingPayload.codecProfile) : '',
+          ts: String(incomingPayload.ts),
+        }, 35).catch((e) => console.error('[FCM call err]:', e?.message));
         sendJson(ws, {
           type: 'call_ringing',
           callId: rawCallId,
           to,
           peerOnline: resDeliver.deliveredOnline,
-          pushSent: !resDeliver.deliveredOnline && fcmTokens.has(to),
+          pushSent: fcmTokens.has(to) || Boolean(fcmServiceAccount),
         });
         break;
       }
@@ -2017,12 +2132,41 @@ setInterval(() => {
   pruneInactiveEntities(now);
 }, 30000);
 
+// Server-side WebSocket heartbeat every 20s to swiftly reap zombie/half-open proxy sockets
+setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) {
+      ws.terminate();
+      continue;
+    }
+    ws.isAlive = false;
+    try { ws.ping(); } catch {}
+  }
+}, 20000);
+
+async function flushBeforeExit(signal) {
+  console.log(`Received ${signal}: flushing state to Cloud Firestore...`);
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  try {
+    await saveCloudStore();
+  } catch (err) {
+    console.error('SIGTERM Firestore flush error:', err?.message || err);
+  }
+  process.exit(0);
+}
+
+process.on('SIGTERM', () => { flushBeforeExit('SIGTERM'); });
+process.on('SIGINT', () => { flushBeforeExit('SIGINT'); });
+
 async function startServer() {
   loadStore();
   await loadCloudStore();
   pruneInactiveEntities(Date.now());
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`SemCall Relay v2.3.0 listening on :${PORT} (region=${REGION}, fcm=${Boolean(fcmServiceAccount)}, cloudStore=${cloudStoreOk})`);
+    console.log(`SemCall Relay v2.3.2 listening on :${PORT} (region=${REGION}, fcm=${Boolean(fcmServiceAccount)}, cloudStore=${cloudStoreOk})`);
   });
 }
 
