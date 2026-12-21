@@ -1,9 +1,9 @@
 {
-    "versionCode":  16,
-    "versionName":  "2.3.0",
-    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.3.0/SemCall.apk",
-    "sha256":  "18d37d7cd6c15ea3e052c503f3de20fdc18a6ace704a4b944fd1b15044104482",
-    "sizeBytes":  5557632,
-    "changelog":  "Премиум-дизайн Dark Glassmorphism (парящая нижняя капсула, стеклянные карточки, градиентные пузыри и неоновые кнопки) + автоудаление неактивных групп и аккаунтов старше 7 дней на сервере.",
-    "releasedAt":  "2026-12-21T05:11:24Z"
+    "versionCode":  17,
+    "versionName":  "2.3.1",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.3.1/SemCall.apk",
+    "sha256":  "09aad29b12df66ea7f72c19d7b0d42964949509cd83d4d2f8d6db0a2f4637f21",
+    "sizeBytes":  5569043,
+    "changelog":  "Исправлена светлая тема: отдельные светлые стеклянные карточки, парящая нижняя капсула, читаемый тёмный текст и высокий контраст на всех экранах.",
+    "releasedAt":  "2026-12-21T05:24:34Z"
 }
