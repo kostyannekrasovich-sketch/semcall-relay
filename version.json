@@ -1,9 +1,9 @@
 {
-    "versionCode":  15,
-    "versionName":  "2.2.2",
-    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.2.2/SemCall.apk",
-    "sha256":  "c06df8676ba2ed8e461874b1f7ecc9d01de731c20f0b06f09fc8c96239e15aaf",
-    "sizeBytes":  5587795,
-    "changelog":  "Самовосстановление звонков при кратковременных обрывах сети/смене Wi-Fi↔4G/VPN (25 сек без сброса) и полная защита от зависших звонков («занято»).",
-    "releasedAt":  "2026-12-20T03:33:10Z"
+    "versionCode":  16,
+    "versionName":  "2.3.0",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.3.0/SemCall.apk",
+    "sha256":  "18d37d7cd6c15ea3e052c503f3de20fdc18a6ace704a4b944fd1b15044104482",
+    "sizeBytes":  5557632,
+    "changelog":  "Премиум-дизайн Dark Glassmorphism (парящая нижняя капсула, стеклянные карточки, градиентные пузыри и неоновые кнопки) + автоудаление неактивных групп и аккаунтов старше 7 дней на сервере.",
+    "releasedAt":  "2026-12-21T05:11:24Z"
 }

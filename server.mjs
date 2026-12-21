@@ -9,6 +9,7 @@ const REGION = process.env.SEMCALL_REGION || 'EU-Global';
 const STORE_PATH = process.env.SEMCALL_STORE_PATH || path.join(process.env.TMPDIR || '/tmp', 'semcall_relay_store.json');
 const MAX_QUEUE_PER_USER = 250;
 const QUEUE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const INACTIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days: auto-prune abandoned accounts & groups
 const VOICE_FRAME_MAGIC = 0xA1;
 const GROUP_VOICE_FRAME_MAGIC = 0xA2;
 const VOICE_HEADER_LEN = 17; // 1 byte magic + 16 bytes callId ASCII/hex
@@ -343,6 +344,75 @@ function applyStoreData(raw) {
   }
 }
 
+function touchProfile(userId) {
+  const prof = profiles.get(userId);
+  if (prof) prof.updatedAt = Date.now();
+}
+
+function touchGroup(group) {
+  if (group) group.updatedAt = Date.now();
+}
+
+/**
+ * Auto-prunes abandoned accounts & groups inactive for > INACTIVE_TTL_MS (7 days).
+ * Safe for returning friends: devices keep E2EE keys locally and automatically
+ * re-register profile/FCM and sync groups on next open.
+ */
+function pruneInactiveEntities(now = Date.now()) {
+  let prunedAccounts = 0;
+  let prunedGroups = 0;
+
+  // 1. Prune inactive offline accounts (> 7 days since last activity & no pending offline queue)
+  for (const [uid, prof] of Array.from(profiles.entries())) {
+    if (clients.has(uid)) continue;
+    const lastActive = Number(prof?.updatedAt || 0);
+    if (lastActive <= 0 || now - lastActive <= INACTIVE_TTL_MS) continue;
+    if (offlineQueue.has(uid)) continue;
+
+    profiles.delete(uid);
+    fcmTokens.delete(uid);
+    prunedAccounts++;
+
+    // Remove pruned user from any groups they left abandoned
+    for (const [gid, g] of Array.from(groups.entries())) {
+      if (!g.members.includes(uid)) continue;
+      g.members = g.members.filter((m) => m !== uid);
+      if (g.members.length === 0) {
+        if (!findActiveCallForGroup(gid)) {
+          groups.delete(gid);
+          prunedGroups++;
+        }
+      } else if (g.adminId === uid) {
+        g.adminId = g.members[0];
+      }
+    }
+  }
+
+  // 2. Prune orphan FCM tokens whose profile no longer exists
+  for (const uid of Array.from(fcmTokens.keys())) {
+    if (!profiles.has(uid) && !clients.has(uid)) {
+      fcmTokens.delete(uid);
+      prunedAccounts++;
+    }
+  }
+
+  // 3. Prune inactive groups (> 7 days with zero messages/edits/calls)
+  for (const [gid, g] of Array.from(groups.entries())) {
+    if (findActiveCallForGroup(gid)) continue;
+    const lastActive = Number(g.updatedAt || g.createdAt || 0);
+    if (g.members.length === 0 || (lastActive > 0 && now - lastActive > INACTIVE_TTL_MS)) {
+      groups.delete(gid);
+      prunedGroups++;
+    }
+  }
+
+  if (prunedAccounts > 0 || prunedGroups > 0) {
+    console.log(`Auto-pruned inactive entities (>7d): accounts=${prunedAccounts}, groups=${prunedGroups}`);
+    scheduleSave();
+  }
+  return { prunedAccounts, prunedGroups };
+}
+
 function loadStore() {
   try {
     if (!fs.existsSync(STORE_PATH)) return;
@@ -648,13 +718,15 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({
       ok: true,
       service: 'semcall-relay',
-      version: '2.2.2',
+      version: '2.3.0',
       region: REGION,
       uptimeSec: Math.floor(process.uptime()),
       onlineUsers: clients.size,
       activeCalls: activeCalls.size,
       activeGroupCalls: activeGroupCalls.size,
       groups: groups.size,
+      profiles: profiles.size,
+      inactiveTtlDays: 7,
       fcmConfigured: Boolean(fcmServiceAccount),
       fcmTokensCount: fcmTokens.size,
       cloudStoreOk,
@@ -666,7 +738,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      version: '2.2.2',
+      version: '2.3.0',
       serverTimeMs: Date.now(),
       region: REGION,
       wsPath: '/ws',
@@ -959,7 +1031,7 @@ wss.on('connection', (ws, req) => {
       sendJson(ws, {
         type: 'auth_ok',
         userId,
-        version: '2.2.2',
+        version: '2.3.0',
         region: REGION,
         serverTimeMs: Date.now(),
         fcmConfigured: Boolean(fcmServiceAccount),
@@ -982,7 +1054,10 @@ wss.on('connection', (ws, req) => {
     }
 
     const me = clients.get(authedUserId);
-    if (me) me.lastSeen = Date.now();
+    if (me) {
+      me.lastSeen = Date.now();
+      touchProfile(authedUserId);
+    }
 
     switch (msg.type) {
       case 'fcm_register': {
@@ -1456,6 +1531,7 @@ wss.on('connection', (ws, req) => {
         const groupId = String(msg.groupId || '').trim();
         const group = groups.get(groupId);
         if (!group || !group.members.includes(authedUserId) || !msg.ciphertext || !msg.nonce || !msg.msgId) break;
+        touchGroup(group);
         const payload = {
           type: 'group_msg',
           groupId,
@@ -1502,6 +1578,7 @@ wss.on('connection', (ws, req) => {
         const groupId = String(msg.groupId || '').trim();
         const group = groups.get(groupId);
         if (!group || !group.members.includes(authedUserId)) break;
+        touchGroup(group);
         const upToTs = Number(msg.upToTs || Date.now());
         for (const uid of group.members) {
           if (uid === authedUserId) continue;
@@ -1559,6 +1636,7 @@ wss.on('connection', (ws, req) => {
         const groupId = String(msg.groupId || '').trim();
         const group = groups.get(groupId);
         if (!group || !me || !group.members.includes(authedUserId)) break;
+        touchGroup(group);
 
         let gc = findActiveCallForGroup(groupId);
         if (gc) {
@@ -1936,13 +2014,15 @@ setInterval(() => {
     }
   }
   if (queueDirty) scheduleSave();
+  pruneInactiveEntities(now);
 }, 30000);
 
 async function startServer() {
   loadStore();
   await loadCloudStore();
+  pruneInactiveEntities(Date.now());
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`SemCall Relay v2.2.0 listening on :${PORT} (region=${REGION}, fcm=${Boolean(fcmServiceAccount)}, cloudStore=${cloudStoreOk})`);
+    console.log(`SemCall Relay v2.3.0 listening on :${PORT} (region=${REGION}, fcm=${Boolean(fcmServiceAccount)}, cloudStore=${cloudStoreOk})`);
   });
 }
 
