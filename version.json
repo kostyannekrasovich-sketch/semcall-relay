@@ -1,9 +1,9 @@
 {
-    "versionCode":  18,
-    "versionName":  "2.3.2",
-    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.3.2/SemCall.apk",
-    "sha256":  "df8b9395814dc51c67346f91a728804457e75c2ac10a777cc55772448cf69f0e",
-    "sizeBytes":  5570503,
-    "changelog":  "Исправлен главный баг Google FCM push-уведомлений (зарезервированный ключ from -\u003e senderId), защита токенов от удаления, нативный звук и всплывающие уведомления как в Telegram, WS-heartbeat 20с и автозапуск OEM.",
-    "releasedAt":  "2026-12-21T05:30:25Z"
+    "versionCode":  19,
+    "versionName":  "2.4.0",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.0/SemCall.apk",
+    "sha256":  "5b54871fa0ae25002635c67b6e7fe33f6b9727a07e088d5fe63b742381e7546e",
+    "sizeBytes":  5615333,
+    "changelog":  "E2EE голосовые сообщения (до 2 мин, Opus 12 кбит/с, автоудаление с сервера после скачивания, группы, волна с перемоткой, скорость 1x/1.5x/2x) + Админ-панель (трафик, устройства, IP, бан/разбан, закрытый режим).",
+    "releasedAt":  "2026-12-23T10:29:41Z"
 }
