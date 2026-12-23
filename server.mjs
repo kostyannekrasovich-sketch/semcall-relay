@@ -18,6 +18,25 @@ const VOICE_HEADER_LEN = 17; // 1 byte magic + 16 bytes callId ASCII/hex
 const MAX_VOICE_FRAME_BYTES = 1024;
 const AI_PROXY_RATE_LIMIT_PER_MIN = 25;
 const WS_JSON_RATE_LIMIT_PER_MIN = 240;
+const SERVER_VERSION = '2.4.0';
+
+// --- E2EE voice notes relay (encrypted blobs only; server never sees keys) ---
+const MEDIA_MAX_BYTES = 256 * 1024;                 // 2 min Opus 12 kbps ~ 190 KB + GCM
+const MEDIA_TTL_MS = 7 * 24 * 60 * 60 * 1000;       // undelivered voice notes expire after 7 days
+const MEDIA_TOTAL_CAP_BYTES = 150 * 1024 * 1024;    // hard cap of Firestore storage for voice notes (of 1 GB free)
+const MEDIA_USER_HOURLY_COUNT = 60;
+const MEDIA_USER_DAILY_BYTES = 20 * 1024 * 1024;
+const MEDIA_CACHE_MAX_BYTES = 8 * 1024 * 1024;      // tiny RAM LRU so fresh notes skip Firestore reads
+const MEDIA_INDEX_MAX = 2500;
+const MEDIA_ID_RE = /^[a-f0-9]{16,32}$/;
+
+// --- Admin panel ---
+const ADMIN_PASSWORD_HASH = String(process.env.ADMIN_PASSWORD_HASH || '').trim(); // pbkdf2-sha256$iter$saltB64$hashB64
+const ADMIN_USER_ID_ENV = String(process.env.ADMIN_USER_ID || '').trim();
+const ADMIN_SESSION_MS = 15 * 60 * 1000;
+const ADMIN_MAX_FAILS = 5;
+const ADMIN_LOCK_MS = 15 * 60 * 1000;
+const RENDER_MONTHLY_LIMIT_BYTES = 100 * 1024 * 1024 * 1024;
 
 const aiRateBuckets = new Map(); // ip -> { count, resetAt }
 
@@ -152,6 +171,45 @@ async function firestoreReadJsonDoc(docName, accessToken) {
   return { exists: true, data: JSON.parse(rawStr) };
 }
 
+function firestoreMediaUrl(mediaId) {
+  return `https://firestore.googleapis.com/v1/projects/${fcmServiceAccount.projectId}/databases/(default)/documents/semcall_media/${mediaId}`;
+}
+
+async function firestorePutMedia(mediaId, buf, owner, accessToken) {
+  const resp = await fetchWithTimeout(firestoreMediaUrl(mediaId), {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      fields: {
+        data: { bytesValue: buf.toString('base64') },
+        owner: { stringValue: owner },
+        createdAt: { integerValue: String(Date.now()) },
+      },
+    }),
+  }, 10000);
+  if (!resp.ok) throw new Error(`Firestore media PUT HTTP ${resp.status}`);
+}
+
+async function firestoreGetMedia(mediaId, accessToken) {
+  const resp = await fetchWithTimeout(firestoreMediaUrl(mediaId), {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  }, 10000);
+  if (resp.status === 404) return null;
+  if (!resp.ok) throw new Error(`Firestore media GET HTTP ${resp.status}`);
+  const doc = await resp.json();
+  const b64 = doc?.fields?.data?.bytesValue;
+  return b64 ? Buffer.from(b64, 'base64') : null;
+}
+
+async function firestoreDeleteMedia(mediaId, accessToken) {
+  const resp = await fetchWithTimeout(firestoreMediaUrl(mediaId), {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  }, 8000);
+  if (!resp.ok && resp.status !== 404) throw new Error(`Firestore media DELETE HTTP ${resp.status}`);
+}
+
 async function firestoreWriteJsonDoc(docName, obj, accessToken) {
   const jsonStr = JSON.stringify(obj);
   if (Buffer.byteLength(jsonStr, 'utf8') > 750 * 1024) {
@@ -223,6 +281,7 @@ async function sendFcmPayload(messageBody, accessToken) {
 
 async function sendFcmDataPush(targetUserId, dataMap, ttlSec = 60) {
   if (!fcmServiceAccount) return false;
+  if (bannedUsers.has(targetUserId)) return false;
   const accessToken = await getFcmAccessToken();
   if (!accessToken) return false;
 
@@ -271,6 +330,359 @@ const RING_RECONNECT_GRACE_MS = 15_000;
 const callDisconnectTimers = new Map();      // "${callId}:${userId}" -> Timeout
 const groupCallDisconnectTimers = new Map(); // "${callId}:${userId}" -> Timeout
 const pendingDeliveryPushTimers = new Map(); // "${targetUserId}:${msgId}" -> Timeout
+
+// Voice notes: index is persisted (relay_media doc), blobs live in Firestore collection semcall_media
+const mediaIndex = new Map();   // mediaId -> { owner, pending: [userId], groupId, size, createdAt }
+const mediaCache = new Map();   // mediaId -> Buffer (insertion-ordered LRU, RAM only)
+const mediaMemStore = new Map(); // mediaId -> Buffer (only when Firestore is not configured, e.g. local tests)
+const mediaQuota = new Map();   // userId -> { hourStart, hourCount, dayStart, dayBytes }
+let mediaCacheBytes = 0;
+let mediaIndexDirty = false;
+
+// Admin: bans, closed mode, per-device traffic usage (persisted in relay_admin doc)
+const bannedUsers = new Map();    // userId -> { displayName, at }
+const approvedUsers = new Set();  // used only when closedMode = true
+const pendingDevices = new Map(); // userId -> { userId, displayName, countryCode, deviceModel, osVersion, appVersion, lastIp, at }
+const adminSessions = new Map();  // token -> { userId, expiresAt }
+const usage = new Map();          // userId -> { mo, dy, call, chat, media, day }
+const serverTraffic = { mo: '', outBytes: 0, inBytes: 0, dy: '', dayOut: 0 };
+const adminFails = new Map();     // key (userId / ip) -> { count, until }
+let closedMode = false;           // OFF by default per owner choice
+let adminUserId = ADMIN_USER_ID_ENV;
+let adminDirty = false;
+let usageDirty = false;
+let lastUsageSaveAt = Date.now();
+let curMonth = '';
+let curDay = '';
+
+function refreshDateKeys(now = Date.now()) {
+  const iso = new Date(now).toISOString();
+  curMonth = iso.slice(0, 7);
+  curDay = iso.slice(0, 10);
+  if (serverTraffic.mo !== curMonth) {
+    serverTraffic.mo = curMonth;
+    serverTraffic.outBytes = 0;
+    serverTraffic.inBytes = 0;
+  }
+  if (serverTraffic.dy !== curDay) {
+    serverTraffic.dy = curDay;
+    serverTraffic.dayOut = 0;
+  }
+}
+refreshDateKeys();
+
+/** Cheap O(1) traffic accounting per user; kind = 'call' | 'chat' | 'media'. */
+function addUsage(userId, kind, bytes) {
+  if (!userId || !bytes) return;
+  let u = usage.get(userId);
+  if (!u) {
+    u = { mo: curMonth, dy: curDay, call: 0, chat: 0, media: 0, day: 0 };
+    usage.set(userId, u);
+  }
+  if (u.mo !== curMonth) {
+    u.mo = curMonth;
+    u.call = 0;
+    u.chat = 0;
+    u.media = 0;
+  }
+  if (u.dy !== curDay) {
+    u.dy = curDay;
+    u.day = 0;
+  }
+  u[kind] = (u[kind] || 0) + bytes;
+  u.day += bytes;
+  usageDirty = true;
+}
+
+function addServerOut(bytes) {
+  serverTraffic.outBytes += bytes;
+  serverTraffic.dayOut += bytes;
+}
+
+function isAccessAllowed(userId) {
+  if (!userId || bannedUsers.has(userId)) return false;
+  if (!closedMode) return true;
+  return userId === adminUserId || approvedUsers.has(userId);
+}
+
+function mediaCachePut(mediaId, buf) {
+  if (mediaCache.has(mediaId)) return;
+  mediaCache.set(mediaId, buf);
+  mediaCacheBytes += buf.length;
+  while (mediaCacheBytes > MEDIA_CACHE_MAX_BYTES && mediaCache.size > 0) {
+    const [oldId, oldBuf] = mediaCache.entries().next().value;
+    mediaCache.delete(oldId);
+    mediaCacheBytes -= oldBuf.length;
+  }
+}
+
+function mediaCacheDrop(mediaId) {
+  const buf = mediaCache.get(mediaId);
+  if (buf) {
+    mediaCache.delete(mediaId);
+    mediaCacheBytes -= buf.length;
+  }
+}
+
+function mediaTotalBytes() {
+  let total = 0;
+  for (const m of mediaIndex.values()) total += m.size || 0;
+  return total;
+}
+
+async function mediaStore(mediaId, buf, owner) {
+  if (fcmServiceAccount) {
+    const accessToken = await getFcmAccessToken();
+    if (!accessToken) throw new Error('No Firestore token');
+    await firestorePutMedia(mediaId, buf, owner, accessToken);
+  } else {
+    mediaMemStore.set(mediaId, buf);
+  }
+  mediaCachePut(mediaId, buf);
+}
+
+async function mediaLoad(mediaId) {
+  const cached = mediaCache.get(mediaId);
+  if (cached) {
+    // refresh LRU position
+    mediaCache.delete(mediaId);
+    mediaCache.set(mediaId, cached);
+    return cached;
+  }
+  const mem = mediaMemStore.get(mediaId);
+  if (mem) return mem;
+  if (!fcmServiceAccount) return null;
+  const accessToken = await getFcmAccessToken();
+  if (!accessToken) return null;
+  const buf = await firestoreGetMedia(mediaId, accessToken);
+  if (buf) mediaCachePut(mediaId, buf);
+  return buf;
+}
+
+function mediaRemove(mediaId, reason = '') {
+  const existed = mediaIndex.delete(mediaId);
+  mediaCacheDrop(mediaId);
+  mediaMemStore.delete(mediaId);
+  if (existed) mediaIndexDirty = true;
+  if (fcmServiceAccount) {
+    getFcmAccessToken()
+      .then((tok) => (tok ? firestoreDeleteMedia(mediaId, tok) : null))
+      .catch((e) => console.error(`[MEDIA] delete ${mediaId} (${reason}) failed:`, e?.message));
+  }
+}
+
+function checkMediaQuota(userId, size, now = Date.now()) {
+  let q = mediaQuota.get(userId);
+  if (!q) {
+    q = { hourStart: now, hourCount: 0, dayStart: now, dayBytes: 0 };
+    mediaQuota.set(userId, q);
+  }
+  if (now - q.hourStart > 60 * 60 * 1000) { q.hourStart = now; q.hourCount = 0; }
+  if (now - q.dayStart > 24 * 60 * 60 * 1000) { q.dayStart = now; q.dayBytes = 0; }
+  if (q.hourCount >= MEDIA_USER_HOURLY_COUNT) return 'Лимит: не более 60 голосовых в час';
+  if (q.dayBytes + size > MEDIA_USER_DAILY_BYTES) return 'Лимит: не более 20 МБ голосовых в сутки';
+  q.hourCount++;
+  q.dayBytes += size;
+  return '';
+}
+
+function makeRoomForMedia(size) {
+  let total = mediaTotalBytes();
+  if (total + size <= MEDIA_TOTAL_CAP_BYTES && mediaIndex.size < MEDIA_INDEX_MAX) return;
+  const oldestFirst = Array.from(mediaIndex.entries()).sort((a, b) => (a[1].createdAt || 0) - (b[1].createdAt || 0));
+  for (const [id, m] of oldestFirst) {
+    if (total + size <= MEDIA_TOTAL_CAP_BYTES && mediaIndex.size < MEDIA_INDEX_MAX) break;
+    total -= m.size || 0;
+    mediaRemove(id, 'cap');
+  }
+}
+
+function verifyUserSignature(userId, message, signatureB64) {
+  const edPub = profiles.get(userId)?.ed25519Pub || clients.get(userId)?.ed25519Pub || '';
+  if (!edPub || !signatureB64) return false;
+  return verifyEd25519Signature(edPub, message, signatureB64);
+}
+
+function readRawBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('Body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+function sendHttpJson(res, status, obj) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(obj));
+}
+
+// --- Admin helpers ---
+function verifyAdminPassword(password) {
+  return new Promise((resolve) => {
+    try {
+      const parts = ADMIN_PASSWORD_HASH.split('$');
+      if (parts.length !== 4 || parts[0] !== 'pbkdf2-sha256') return resolve(false);
+      const iterations = Number(parts[1]);
+      const salt = Buffer.from(parts[2], 'base64');
+      const expected = Buffer.from(parts[3], 'base64');
+      if (!iterations || iterations < 10000 || !salt.length || !expected.length) return resolve(false);
+      crypto.pbkdf2(String(password || ''), salt, iterations, expected.length, 'sha256', (err, derived) => {
+        if (err) return resolve(false);
+        resolve(derived.length === expected.length && crypto.timingSafeEqual(derived, expected));
+      });
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+function isAdminLocked(key, now = Date.now()) {
+  const f = adminFails.get(key);
+  return Boolean(f && f.count >= ADMIN_MAX_FAILS && now < f.until);
+}
+
+function registerAdminFail(key, now = Date.now()) {
+  const f = adminFails.get(key);
+  if (!f || now > f.until) {
+    adminFails.set(key, { count: 1, until: now + ADMIN_LOCK_MS });
+  } else {
+    f.count++;
+  }
+}
+
+/** Bans a user: closes the socket, ends calls, drops queues/media. Data is restored only by unban. */
+function banUser(userId) {
+  if (!userId || userId === adminUserId) return false;
+  const prof = profiles.get(userId) || pendingDevices.get(userId);
+  bannedUsers.set(userId, { displayName: prof?.displayName || 'Устройство', at: Date.now() });
+  approvedUsers.delete(userId);
+  pendingDevices.delete(userId);
+  offlineQueue.delete(userId);
+  for (const [cid, session] of Array.from(activeCalls.entries())) {
+    if (session.a !== userId && session.b !== userId) continue;
+    const peerId = session.a === userId ? session.b : session.a;
+    clearAllTimersForCall(cid);
+    activeCalls.delete(cid);
+    enqueueOrDeliver(peerId, { type: 'call_hangup', callId: cid, from: userId, reason: 'peer_disconnected', ts: Date.now() }, false);
+  }
+  for (const gc of Array.from(activeGroupCalls.values())) {
+    if (gc.participants.has(userId)) removeUserFromGroupCall(gc, userId);
+  }
+  for (const [mid, m] of Array.from(mediaIndex.entries())) {
+    if (m.owner === userId) {
+      mediaRemove(mid, 'ban');
+    } else if (m.pending.includes(userId)) {
+      m.pending = m.pending.filter((p) => p !== userId);
+      mediaIndexDirty = true;
+      if (m.pending.length === 0) mediaRemove(mid, 'ban');
+    }
+  }
+  const live = clients.get(userId);
+  if (live) {
+    sendJson(live.ws, { type: 'auth_error', code: 'BANNED', error: 'Доступ закрыт администратором' });
+    try { live.ws.close(4010, 'Banned'); } catch {}
+  }
+  adminDirty = true;
+  scheduleSave();
+  return true;
+}
+
+function getClientIp(req) {
+  const raw = String(req?.headers?.['x-forwarded-for'] || req?.socket?.remoteAddress || '').split(',')[0].trim();
+  return raw.replace(/^::ffff:/, '').slice(0, 64);
+}
+
+function createAdminSession(userId) {
+  const token = crypto.randomBytes(24).toString('hex');
+  adminSessions.set(token, { userId, expiresAt: Date.now() + ADMIN_SESSION_MS });
+  return token;
+}
+
+function isValidAdminSession(req) {
+  const tok = String(req.headers['x-admin-token'] || '').trim();
+  if (!tok) return false;
+  const s = adminSessions.get(tok);
+  if (!s) return false;
+  if (Date.now() > s.expiresAt) {
+    adminSessions.delete(tok);
+    return false;
+  }
+  return s.userId === adminUserId;
+}
+
+function buildAdminStats() {
+  const now = Date.now();
+  refreshDateKeys(now);
+  const ids = new Set([...profiles.keys(), ...bannedUsers.keys()]);
+  const devices = [];
+  for (const uid of ids) {
+    const prof = profiles.get(uid) || {};
+    const live = clients.get(uid);
+    const u = usage.get(uid);
+    const sameMonth = u && u.mo === curMonth;
+    const call = sameMonth ? u.call : 0;
+    const chat = sameMonth ? u.chat : 0;
+    const media = sameMonth ? u.media : 0;
+    devices.push({
+      userId: uid,
+      displayName: prof.displayName || bannedUsers.get(uid)?.displayName || 'Устройство',
+      countryCode: prof.countryCode || '',
+      deviceModel: prof.deviceModel || '',
+      osVersion: prof.osVersion || '',
+      appVersion: prof.appVersion || '',
+      lastIp: live?.lastIp || prof.lastIp || '',
+      online: Boolean(live && live.ws.readyState === 1),
+      lastSeenAt: live ? now : Number(prof.updatedAt || 0),
+      banned: bannedUsers.has(uid),
+      approved: !closedMode || uid === adminUserId || approvedUsers.has(uid),
+      isAdmin: uid === adminUserId,
+      monthBytes: call + chat + media,
+      callBytes: call,
+      chatBytes: chat,
+      mediaBytes: media,
+      todayBytes: u && u.dy === curDay ? u.day : 0,
+    });
+  }
+  devices.sort((a, b) => (b.online - a.online) || (b.monthBytes - a.monthBytes));
+  return {
+    ok: true,
+    type: 'admin_stats',
+    server: {
+      version: SERVER_VERSION,
+      region: REGION,
+      uptimeSec: Math.floor(process.uptime()),
+      month: curMonth,
+      monthOutBytes: serverTraffic.outBytes,
+      monthInBytes: serverTraffic.inBytes,
+      todayOutBytes: serverTraffic.dayOut,
+      monthlyLimitBytes: RENDER_MONTHLY_LIMIT_BYTES,
+      onlineUsers: clients.size,
+      devicesTotal: profiles.size,
+      groups: groups.size,
+      activeCalls: activeCalls.size,
+      activeGroupCalls: activeGroupCalls.size,
+      mediaCount: mediaIndex.size,
+      mediaBytes: mediaTotalBytes(),
+      mediaCapBytes: MEDIA_TOTAL_CAP_BYTES,
+      fcmConfigured: Boolean(fcmServiceAccount),
+      cloudStoreOk,
+      closedMode,
+    },
+    devices: devices.slice(0, 300),
+    pending: Array.from(pendingDevices.values()).sort((a, b) => b.at - a.at).slice(0, 50),
+    ts: now,
+  };
+}
 
 function cancelPendingDeliveryPush(targetUserId, msgId) {
   if (!targetUserId || !msgId) return;
@@ -401,6 +813,42 @@ function applyStoreData(raw) {
       if (merged.length > 0) offlineQueue.set(uid, merged.slice(-MAX_QUEUE_PER_USER));
     }
   }
+  if (raw.mediaIndex && typeof raw.mediaIndex === 'object') {
+    for (const [mid, m] of Object.entries(raw.mediaIndex)) {
+      if (MEDIA_ID_RE.test(mid) && m && Array.isArray(m.pending) && now - (m.createdAt || 0) < MEDIA_TTL_MS) {
+        if (!mediaIndex.has(mid)) mediaIndex.set(mid, m);
+      }
+    }
+  }
+  if (raw.admin && typeof raw.admin === 'object') {
+    const a = raw.admin;
+    if (typeof a.closedMode === 'boolean') closedMode = a.closedMode;
+    if (a.bannedUsers && typeof a.bannedUsers === 'object') {
+      for (const [uid, info] of Object.entries(a.bannedUsers)) {
+        if (uid) bannedUsers.set(uid, info || { displayName: 'Устройство', at: now });
+      }
+    }
+    if (Array.isArray(a.approvedUsers)) {
+      for (const uid of a.approvedUsers) if (uid) approvedUsers.add(String(uid));
+    }
+    if (Array.isArray(a.pendingDevices)) {
+      for (const d of a.pendingDevices) if (d?.userId) pendingDevices.set(d.userId, d);
+    }
+    if (a.serverTraffic && typeof a.serverTraffic === 'object') {
+      if (a.serverTraffic.mo === curMonth) {
+        serverTraffic.outBytes = Math.max(serverTraffic.outBytes, Number(a.serverTraffic.outBytes || 0));
+        serverTraffic.inBytes = Math.max(serverTraffic.inBytes, Number(a.serverTraffic.inBytes || 0));
+      }
+      if (a.serverTraffic.dy === curDay) {
+        serverTraffic.dayOut = Math.max(serverTraffic.dayOut, Number(a.serverTraffic.dayOut || 0));
+      }
+    }
+    if (a.usage && typeof a.usage === 'object') {
+      for (const [uid, u] of Object.entries(a.usage)) {
+        if (uid && u && typeof u === 'object') usage.set(uid, u);
+      }
+    }
+  }
 }
 
 function touchProfile(userId) {
@@ -414,16 +862,36 @@ function touchGroup(group) {
 
 /**
  * Auto-prunes abandoned accounts & groups inactive for > INACTIVE_TTL_MS (7 days).
+ * Also expires undelivered voice note blobs > MEDIA_TTL_MS (7 days).
  * Safe for returning friends: devices keep E2EE keys locally and automatically
  * re-register profile/FCM and sync groups on next open.
  */
 function pruneInactiveEntities(now = Date.now()) {
   let prunedAccounts = 0;
   let prunedGroups = 0;
+  let prunedMedia = 0;
+
+  // 0. Expire old undelivered voice notes (> 7 days)
+  for (const [mid, m] of Array.from(mediaIndex.entries())) {
+    if (!m || m.pending.length === 0 || now - Number(m.createdAt || 0) > MEDIA_TTL_MS) {
+      mediaRemove(mid, 'ttl');
+      prunedMedia++;
+    }
+  }
+  for (const [uid, q] of mediaQuota.entries()) {
+    if (now - q.dayStart > 2 * 24 * 60 * 60 * 1000) mediaQuota.delete(uid);
+  }
+  for (const [tok, s] of adminSessions.entries()) {
+    if (now > s.expiresAt) adminSessions.delete(tok);
+  }
+  for (const [k, f] of adminFails.entries()) {
+    if (now > f.until) adminFails.delete(k);
+  }
 
   // 1. Prune inactive offline accounts (> 7 days since last activity & no pending offline queue)
   for (const [uid, prof] of Array.from(profiles.entries())) {
     if (clients.has(uid)) continue;
+    if (uid === adminUserId || bannedUsers.has(uid)) continue;
     const lastActive = Number(prof?.updatedAt || 0);
     if (lastActive <= 0 || now - lastActive <= INACTIVE_TTL_MS) continue;
     if (offlineQueue.has(uid)) continue;
@@ -460,11 +928,11 @@ function pruneInactiveEntities(now = Date.now()) {
     }
   }
 
-  if (prunedAccounts > 0 || prunedGroups > 0) {
-    console.log(`Auto-pruned inactive entities (>7d): accounts=${prunedAccounts}, groups=${prunedGroups}`);
+  if (prunedAccounts > 0 || prunedGroups > 0 || prunedMedia > 0) {
+    console.log(`Auto-pruned (>7d): accounts=${prunedAccounts}, groups=${prunedGroups}, media=${prunedMedia}`);
     scheduleSave();
   }
-  return { prunedAccounts, prunedGroups };
+  return { prunedAccounts, prunedGroups, prunedMedia };
 }
 
 function loadStore() {
@@ -489,8 +957,12 @@ async function loadCloudStore() {
     if (coreRes.data) applyStoreData(coreRes.data);
     const queueRes = await firestoreReadJsonDoc('relay_queue', accessToken);
     if (queueRes.data) applyStoreData(queueRes.data);
+    const mediaRes = await firestoreReadJsonDoc('relay_media', accessToken);
+    if (mediaRes.data) applyStoreData({ mediaIndex: mediaRes.data.mediaIndex });
+    const adminRes = await firestoreReadJsonDoc('relay_admin', accessToken);
+    if (adminRes.data) applyStoreData({ admin: adminRes.data });
     cloudStoreOk = true;
-    console.log(`Cloud Firestore loaded: profiles=${profiles.size}, fcmTokens=${fcmTokens.size}, groups=${groups.size}, queuedUsers=${offlineQueue.size}`);
+    console.log(`Cloud Firestore loaded: profiles=${profiles.size}, fcmTokens=${fcmTokens.size}, groups=${groups.size}, queuedUsers=${offlineQueue.size}, media=${mediaIndex.size}, banned=${bannedUsers.size}`);
   } catch (err) {
     cloudStoreOk = false;
     console.error('Cloud Firestore load warning:', err?.message);
@@ -523,6 +995,23 @@ async function saveCloudStore() {
     }
     await firestoreWriteJsonDoc('relay_core', coreObj, accessToken);
     await firestoreWriteJsonDoc('relay_queue', { offlineQueue: prunedQueue }, accessToken);
+    if (mediaIndexDirty) {
+      await firestoreWriteJsonDoc('relay_media', { mediaIndex: Object.fromEntries(mediaIndex.entries()) }, accessToken);
+      mediaIndexDirty = false;
+    }
+    if (adminDirty || (usageDirty && now - lastUsageSaveAt > 60_000)) {
+      await firestoreWriteJsonDoc('relay_admin', {
+        closedMode,
+        bannedUsers: Object.fromEntries(bannedUsers.entries()),
+        approvedUsers: Array.from(approvedUsers).slice(-500),
+        pendingDevices: Array.from(pendingDevices.values()).slice(-100),
+        serverTraffic,
+        usage: Object.fromEntries(Array.from(usage.entries()).slice(-500)),
+      }, accessToken);
+      adminDirty = false;
+      usageDirty = false;
+      lastUsageSaveAt = now;
+    }
     cloudStoreOk = true;
   } catch (err) {
     cloudStoreOk = false;
@@ -547,6 +1036,15 @@ function scheduleSave() {
         fcmTokens: Object.fromEntries(fcmTokens.entries()),
         groups: Array.from(groups.values()).slice(-500),
         offlineQueue: Object.fromEntries(offlineQueue.entries()),
+        mediaIndex: Object.fromEntries(mediaIndex.entries()),
+        admin: {
+          closedMode,
+          bannedUsers: Object.fromEntries(bannedUsers.entries()),
+          approvedUsers: Array.from(approvedUsers).slice(-500),
+          pendingDevices: Array.from(pendingDevices.values()).slice(-100),
+          serverTraffic,
+          usage: Object.fromEntries(Array.from(usage.entries()).slice(-500)),
+        },
       };
       fs.writeFileSync(STORE_PATH, JSON.stringify(data), 'utf8');
     } catch {
@@ -591,7 +1089,11 @@ function verifyEd25519Signature(ed25519PubB64, messageStr, signatureB64) {
 
 function sendJson(ws, obj) {
   if (ws && ws.readyState === 1) {
-    ws.send(JSON.stringify(obj));
+    const str = JSON.stringify(obj);
+    ws.send(str);
+    const bytes = Buffer.byteLength(str, 'utf8');
+    addServerOut(bytes);
+    if (ws.semcallUserId) addUsage(ws.semcallUserId, 'chat', bytes);
     return true;
   }
   return false;
@@ -800,7 +1302,7 @@ function readJsonBody(req, maxBytes = 256 * 1024) {
 function setCorsHeaders(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-AI-Api-Key, Authorization');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-AI-Api-Key, Authorization, X-User-Id, X-Media-Id, X-Ts, X-Signature, X-To, X-Group-Id, X-Admin-Token');
   res.setHeader('Cache-Control', 'no-store');
 }
 
@@ -820,7 +1322,7 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({
       ok: true,
       service: 'semcall-relay',
-      version: '2.3.2',
+      version: SERVER_VERSION,
       region: REGION,
       uptimeSec: Math.floor(process.uptime()),
       onlineUsers: clients.size,
@@ -832,6 +1334,10 @@ const server = http.createServer(async (req, res) => {
       fcmConfigured: Boolean(fcmServiceAccount),
       fcmTokensCount: fcmTokens.size,
       cloudStoreOk,
+      supportsMedia: true,
+      supportsAdmin: Boolean(adminUserId && ADMIN_PASSWORD_HASH),
+      closedMode,
+      mediaCount: mediaIndex.size,
     }));
     return;
   }
@@ -840,17 +1346,278 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      version: '2.3.2',
+      version: SERVER_VERSION,
       serverTimeMs: Date.now(),
       region: REGION,
       wsPath: '/ws',
       supportsBinaryVoice: true,
       supportsGroupCalls: true,
+      supportsMedia: true,
+      supportsAdmin: Boolean(adminUserId && ADMIN_PASSWORD_HASH),
       supportsFcm: Boolean(fcmServiceAccount),
       cloudStoreOk,
       supportsAiProxy: true,
     }));
     return;
+  }
+
+  // --- E2EE Voice Notes HTTP Relay (encrypted blobs only) ---
+  if (req.method === 'POST' && pathname === '/api/media/upload') {
+    try {
+      const userId = String(req.headers['x-user-id'] || '').trim();
+      const mediaId = String(req.headers['x-media-id'] || '').trim().toLowerCase();
+      const ts = Number(req.headers['x-ts'] || 0);
+      const signature = String(req.headers['x-signature'] || '').trim();
+      const toPeer = String(req.headers['x-to'] || '').trim();
+      const groupId = String(req.headers['x-group-id'] || '').trim();
+
+      if (!userId || !MEDIA_ID_RE.test(mediaId) || !ts || !signature || (!toPeer && !groupId)) {
+        return sendHttpJson(res, 400, { ok: false, error: 'Missing media upload headers' });
+      }
+      if (!isAccessAllowed(userId)) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
+      }
+      if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) {
+        return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
+      }
+      const buf = await readRawBody(req, MEDIA_MAX_BYTES);
+      if (buf.length < 32) {
+        return sendHttpJson(res, 400, { ok: false, error: 'Empty media blob' });
+      }
+      const sigMsg = `semcall-media-up:${userId}:${mediaId}:${ts}:${buf.length}`;
+      if (!verifyUserSignature(userId, sigMsg, signature)) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Invalid upload signature' });
+      }
+      const existing = mediaIndex.get(mediaId);
+      if (existing && existing.owner !== userId) {
+        return sendHttpJson(res, 409, { ok: false, error: 'Media ID conflict' });
+      }
+      if (existing) {
+        return sendHttpJson(res, 200, { ok: true, mediaId, size: existing.size, duplicate: true });
+      }
+
+      let pending = [];
+      let safeGroupId = '';
+      if (groupId) {
+        const g = groups.get(groupId);
+        if (!g || !g.members.includes(userId)) {
+          return sendHttpJson(res, 403, { ok: false, error: 'Not a group member' });
+        }
+        pending = g.members.filter((m) => m !== userId && !bannedUsers.has(m));
+        safeGroupId = groupId;
+      } else {
+        if (toPeer === userId || bannedUsers.has(toPeer)) {
+          return sendHttpJson(res, 400, { ok: false, error: 'Invalid recipient' });
+        }
+        pending = [toPeer];
+      }
+      if (pending.length === 0) {
+        return sendHttpJson(res, 400, { ok: false, error: 'No recipients' });
+      }
+
+      const quotaErr = checkMediaQuota(userId, buf.length);
+      if (quotaErr) {
+        return sendHttpJson(res, 429, { ok: false, error: quotaErr });
+      }
+      makeRoomForMedia(buf.length);
+      await mediaStore(mediaId, buf, userId);
+      mediaIndex.set(mediaId, {
+        owner: userId,
+        pending,
+        groupId: safeGroupId,
+        size: buf.length,
+        createdAt: Date.now(),
+      });
+      mediaIndexDirty = true;
+      serverTraffic.inBytes += buf.length;
+      addUsage(userId, 'media', buf.length);
+      scheduleSave();
+      return sendHttpJson(res, 200, { ok: true, mediaId, size: buf.length });
+    } catch (err) {
+      const tooBig = err?.message === 'Body too large';
+      return sendHttpJson(res, tooBig ? 413 : 500, { ok: false, error: err?.message || 'Upload error' });
+    }
+  }
+
+  const mediaAckMatch = pathname.match(/^\/api\/media\/([a-f0-9]{16,32})\/ack$/);
+  if (req.method === 'POST' && mediaAckMatch) {
+    try {
+      const mediaId = mediaAckMatch[1];
+      const body = await readJsonBody(req, 8 * 1024);
+      const userId = String(body.userId || '').trim();
+      const ts = Number(body.ts || 0);
+      const signature = String(body.signature || '').trim();
+      if (!userId || !ts || !signature) {
+        return sendHttpJson(res, 400, { ok: false, error: 'Missing ack fields' });
+      }
+      if (!isAccessAllowed(userId)) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
+      }
+      if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) {
+        return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
+      }
+      if (!verifyUserSignature(userId, `semcall-media-ack:${userId}:${mediaId}:${ts}`, signature)) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Invalid ack signature' });
+      }
+      const entry = mediaIndex.get(mediaId);
+      if (entry && entry.pending.includes(userId)) {
+        entry.pending = entry.pending.filter((p) => p !== userId);
+        mediaIndexDirty = true;
+        if (entry.pending.length === 0) {
+          mediaRemove(mediaId, 'delivered');
+        }
+        scheduleSave();
+      }
+      return sendHttpJson(res, 200, { ok: true, deleted: !mediaIndex.has(mediaId) });
+    } catch (err) {
+      return sendHttpJson(res, 400, { ok: false, error: err?.message || 'Bad request' });
+    }
+  }
+
+  const mediaGetMatch = pathname.match(/^\/api\/media\/([a-f0-9]{16,32})$/);
+  if (req.method === 'GET' && mediaGetMatch) {
+    try {
+      const mediaId = mediaGetMatch[1];
+      const userId = String(req.headers['x-user-id'] || '').trim();
+      const ts = Number(req.headers['x-ts'] || 0);
+      const signature = String(req.headers['x-signature'] || '').trim();
+      if (!userId || !ts || !signature) {
+        return sendHttpJson(res, 400, { ok: false, error: 'Missing auth headers' });
+      }
+      if (!isAccessAllowed(userId)) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
+      }
+      if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) {
+        return sendHttpJson(res, 400, { ok: false, error: 'Timestamp expired' });
+      }
+      const entry = mediaIndex.get(mediaId);
+      if (!entry) {
+        return sendHttpJson(res, 404, { ok: false, error: 'Media not found or expired' });
+      }
+      const isGroupMember = entry.groupId && groups.get(entry.groupId)?.members.includes(userId);
+      if (entry.owner !== userId && !entry.pending.includes(userId) && !isGroupMember) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Forbidden' });
+      }
+      if (!verifyUserSignature(userId, `semcall-media-get:${userId}:${mediaId}:${ts}`, signature)) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Invalid signature' });
+      }
+      const buf = await mediaLoad(mediaId);
+      if (!buf) {
+        return sendHttpJson(res, 404, { ok: false, error: 'Media blob missing' });
+      }
+      addServerOut(buf.length);
+      addUsage(userId, 'media', buf.length);
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(buf.length),
+      });
+      res.end(buf);
+      return;
+    } catch (err) {
+      return sendHttpJson(res, 500, { ok: false, error: err?.message || 'Download error' });
+    }
+  }
+
+  // --- Admin Panel HTTP API (Ed25519 device key + PBKDF2 password) ---
+  if (req.method === 'POST' && pathname === '/api/admin/login') {
+    const ip = getClientIp(req);
+    try {
+      if (!adminUserId || !ADMIN_PASSWORD_HASH) {
+        return sendHttpJson(res, 503, { ok: false, error: 'Админка не настроена (ADMIN_USER_ID / ADMIN_PASSWORD_HASH)' });
+      }
+      if (isAdminLocked(ip)) {
+        return sendHttpJson(res, 429, { ok: false, error: 'Слишком много попыток. Подождите 15 минут.' });
+      }
+      const body = await readJsonBody(req, 8 * 1024);
+      const userId = String(body.userId || '').trim();
+      const ts = Number(body.ts || 0);
+      const signature = String(body.signature || '').trim();
+      const password = String(body.password || '');
+
+      if (userId !== adminUserId) {
+        registerAdminFail(ip);
+        return sendHttpJson(res, 403, { ok: false, error: 'Доступ разрешён только с устройства владельца' });
+      }
+      if (!ts || Math.abs(Date.now() - ts) > 5 * 60 * 1000) {
+        return sendHttpJson(res, 400, { ok: false, error: 'Время запроса истекло' });
+      }
+      if (!verifyUserSignature(userId, `semcall-admin:${userId}:${ts}`, signature)) {
+        registerAdminFail(ip);
+        return sendHttpJson(res, 403, { ok: false, error: 'Неверная подпись устройства' });
+      }
+      if (isAdminLocked(userId)) {
+        return sendHttpJson(res, 429, { ok: false, error: 'Слишком много попыток. Подождите 15 минут.' });
+      }
+      const okPwd = await verifyAdminPassword(password);
+      if (!okPwd) {
+        registerAdminFail(ip);
+        registerAdminFail(userId);
+        return sendHttpJson(res, 403, { ok: false, error: 'Неверный пароль' });
+      }
+      adminFails.delete(ip);
+      adminFails.delete(userId);
+      const token = createAdminSession(userId);
+      return sendHttpJson(res, 200, { ok: true, token, expiresInMs: ADMIN_SESSION_MS, stats: buildAdminStats() });
+    } catch (err) {
+      return sendHttpJson(res, 400, { ok: false, error: err?.message || 'Bad request' });
+    }
+  }
+
+  if (req.method === 'GET' && pathname === '/api/admin/stats') {
+    if (!isValidAdminSession(req)) {
+      return sendHttpJson(res, 401, { ok: false, error: 'Сессия истекла' });
+    }
+    return sendHttpJson(res, 200, buildAdminStats());
+  }
+
+  if (req.method === 'POST' && pathname === '/api/admin/action') {
+    if (!isValidAdminSession(req)) {
+      return sendHttpJson(res, 401, { ok: false, error: 'Сессия истекла' });
+    }
+    try {
+      const body = await readJsonBody(req, 8 * 1024);
+      const action = String(body.action || '').trim();
+      const targetId = String(body.userId || '').trim();
+
+      if (action === 'ban' && targetId) {
+        banUser(targetId);
+      } else if (action === 'unban' && targetId) {
+        bannedUsers.delete(targetId);
+        adminDirty = true;
+        scheduleSave();
+      } else if (action === 'kick' && targetId) {
+        const live = clients.get(targetId);
+        if (live) {
+          sendJson(live.ws, { type: 'auth_error', code: 'KICKED', error: 'Соединение сброшено администратором' });
+          try { live.ws.close(4012, 'Kicked'); } catch {}
+        }
+      } else if (action === 'approve' && targetId) {
+        approvedUsers.add(targetId);
+        pendingDevices.delete(targetId);
+        adminDirty = true;
+        scheduleSave();
+      } else if (action === 'reject_pending' && targetId) {
+        pendingDevices.delete(targetId);
+        adminDirty = true;
+        scheduleSave();
+      } else if (action === 'set_closed_mode') {
+        closedMode = Boolean(body.enabled);
+        if (closedMode) {
+          // Auto-approve currently registered non-banned users so toggling closedMode won't lock out friends!
+          for (const uid of profiles.keys()) {
+            if (!bannedUsers.has(uid)) approvedUsers.add(uid);
+          }
+          if (adminUserId) approvedUsers.add(adminUserId);
+        }
+        adminDirty = true;
+        scheduleSave();
+      } else {
+        return sendHttpJson(res, 400, { ok: false, error: 'Неизвестное действие' });
+      }
+      return sendHttpJson(res, 200, buildAdminStats());
+    } catch (err) {
+      return sendHttpJson(res, 400, { ok: false, error: err?.message || 'Bad request' });
+    }
   }
 
   // Signed HTTP background delivery ack (sent by a sleeping phone woken by FCM)
@@ -880,6 +1647,9 @@ const server = http.createServer(async (req, res) => {
         if (computeExpectedUserId(String(body.x25519Pub), String(body.ed25519Pub)) === userId) {
           edPub = String(body.ed25519Pub);
         }
+      }
+      if (bannedUsers.has(userId)) {
+        return sendHttpJson(res, 403, { ok: false, error: 'Banned' });
       }
       if (!edPub || !verifyEd25519Signature(edPub, `semcall-ack:${userId}:${msgId}:${ts}`, signature)) {
         res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1001,6 +1771,7 @@ wss.on('connection', (ws, req) => {
   }
 
   const nonce = crypto.randomBytes(24).toString('hex');
+  const clientIp = getClientIp(req);
   let authedUserId = null;
   let wsJsonCount = 0;
   let wsJsonWindowReset = Date.now() + 60_000;
@@ -1040,9 +1811,13 @@ wss.on('connection', (ws, req) => {
         }
         const targetId = session.a === authedUserId ? session.b : session.a;
         session.lastFrameAt = Date.now();
+        serverTraffic.inBytes += buf.length;
+        addUsage(authedUserId, 'call', buf.length);
         const target = clients.get(targetId);
         if (target && target.ws.readyState === 1) {
           target.ws.send(buf, { binary: true, compress: false });
+          addServerOut(buf.length);
+          addUsage(targetId, 'call', buf.length);
         }
         return;
       }
@@ -1058,11 +1833,15 @@ wss.on('connection', (ws, req) => {
           return;
         }
         gc.lastFrameAt = Date.now();
+        serverTraffic.inBytes += buf.length;
+        addUsage(authedUserId, 'call', buf.length);
         for (const peerId of gc.participants.keys()) {
           if (peerId === authedUserId) continue;
           const target = clients.get(peerId);
           if (target && target.ws.readyState === 1) {
             target.ws.send(buf, { binary: true, compress: false });
+            addServerOut(buf.length);
+            addUsage(peerId, 'call', buf.length);
           }
         }
         return;
@@ -1114,20 +1893,53 @@ wss.on('connection', (ws, req) => {
         return;
       }
 
+      const deviceModel = String(msg.deviceModel || '').slice(0, 64);
+      const osVersion = String(msg.osVersion || '').slice(0, 32);
+      const appVersion = String(msg.appVersion || '').slice(0, 24);
+
+      if (bannedUsers.has(userId)) {
+        sendJson(ws, { type: 'auth_error', code: 'BANNED', error: 'Доступ закрыт администратором' });
+        ws.close(4010, 'Banned');
+        return;
+      }
+      if (closedMode && userId !== adminUserId && !approvedUsers.has(userId)) {
+        pendingDevices.set(userId, {
+          userId,
+          displayName: String(displayName || 'SemCall User').slice(0, 40),
+          countryCode: String(countryCode || 'RU').slice(0, 4).toUpperCase(),
+          deviceModel,
+          osVersion,
+          appVersion,
+          lastIp: clientIp,
+          at: Date.now(),
+        });
+        adminDirty = true;
+        scheduleSave();
+        sendJson(ws, { type: 'auth_error', code: 'PENDING_APPROVAL', error: 'Ожидание одобрения администратора' });
+        ws.close(4011, 'Pending approval');
+        return;
+      }
+
       clearTimeout(authTimer);
       authedUserId = userId;
+      ws.semcallUserId = userId;
 
       const existing = clients.get(userId);
       if (existing && existing.ws !== ws && existing.ws.readyState === 1) {
         existing.ws.close(4000, 'Replaced by new connection');
       }
 
+      const prevProf = profiles.get(userId) || {};
       const profile = {
         userId,
         x25519Pub,
         ed25519Pub,
         displayName: String(displayName || 'SemCall User').slice(0, 40),
         countryCode: String(countryCode || 'RU').slice(0, 4).toUpperCase(),
+        deviceModel: deviceModel || prevProf.deviceModel || '',
+        osVersion: osVersion || prevProf.osVersion || '',
+        appVersion: appVersion || prevProf.appVersion || '',
+        lastIp: clientIp || prevProf.lastIp || '',
         updatedAt: Date.now(),
       };
       profiles.set(userId, profile);
@@ -1137,12 +1949,14 @@ wss.on('connection', (ws, req) => {
       sendJson(ws, {
         type: 'auth_ok',
         userId,
-        version: '2.3.2',
+        version: SERVER_VERSION,
         region: REGION,
         serverTimeMs: Date.now(),
         fcmConfigured: Boolean(fcmServiceAccount),
         fcmTokenRegistered: fcmTokens.has(userId),
         cloudStoreOk,
+        supportsMedia: true,
+        isAdmin: Boolean(adminUserId && userId === adminUserId),
       });
 
       resumeCallsForUser(userId, ws);
@@ -1158,6 +1972,10 @@ wss.on('connection', (ws, req) => {
       }
       return;
     }
+
+    const rawJsonBytes = Buffer.byteLength(data.toString('utf8'), 'utf8');
+    serverTraffic.inBytes += rawJsonBytes;
+    addUsage(authedUserId, 'chat', rawJsonBytes);
 
     const me = clients.get(authedUserId);
     if (me) {
@@ -1241,12 +2059,15 @@ wss.on('connection', (ws, req) => {
         if (typeof msg.countryCode === 'string') {
           me.countryCode = msg.countryCode.slice(0, 4).toUpperCase();
         }
+        const prevProf = profiles.get(authedUserId) || {};
         profiles.set(authedUserId, {
+          ...prevProf,
           userId: authedUserId,
           x25519Pub: me.x25519Pub,
           ed25519Pub: me.ed25519Pub,
           displayName: me.displayName,
           countryCode: me.countryCode,
+          lastIp: me.lastIp || prevProf.lastIp || '',
           updatedAt: Date.now(),
         });
         scheduleSave();
@@ -1335,6 +2156,7 @@ wss.on('connection', (ws, req) => {
       case 'chat_msg': {
         const to = String(msg.to || '').trim();
         if (!to || !msg.ciphertext || !msg.nonce || !msg.msgId) break;
+        const mediaHint = msg.mediaHint === 'voice' ? 'voice' : '';
         const payload = {
           type: 'chat_msg',
           from: authedUserId,
@@ -1343,6 +2165,7 @@ wss.on('connection', (ws, req) => {
           nonce: String(msg.nonce),
           seq: Number(msg.seq || 0),
           ts: Number(msg.ts || Date.now()),
+          ...(mediaHint ? { mediaHint } : {}),
         };
         const resDeliver = enqueueGuaranteed(to, payload);
         const fcmData = {
@@ -1355,6 +2178,7 @@ wss.on('connection', (ws, req) => {
           seq: String(payload.seq),
           ts: String(payload.ts),
           queueId: resDeliver.queueId || '',
+          ...(mediaHint ? { mediaHint } : {}),
         };
         if (!resDeliver.deliveredOnline && !resDeliver.alreadyQueued) {
           sendFcmDataPush(to, fcmData, 86400).catch((e) => console.error('[FCM chat err]:', e?.message));
@@ -1645,6 +2469,7 @@ wss.on('connection', (ws, req) => {
         const group = groups.get(groupId);
         if (!group || !group.members.includes(authedUserId) || !msg.ciphertext || !msg.nonce || !msg.msgId) break;
         touchGroup(group);
+        const mediaHint = msg.mediaHint === 'voice' ? 'voice' : '';
         const payload = {
           type: 'group_msg',
           groupId,
@@ -1655,6 +2480,7 @@ wss.on('connection', (ws, req) => {
           nonce: String(msg.nonce),
           seq: Number(msg.seq || 0),
           ts: Number(msg.ts || Date.now()),
+          ...(mediaHint ? { mediaHint } : {}),
         };
         let deliveredAnyOnline = false;
         for (const uid of group.members) {
@@ -1672,6 +2498,7 @@ wss.on('connection', (ws, req) => {
             seq: String(payload.seq),
             ts: String(payload.ts),
             queueId: resDeliver.queueId || '',
+            ...(mediaHint ? { mediaHint } : {}),
           };
           if (resDeliver.deliveredOnline) {
             deliveredAnyOnline = true;
@@ -2151,6 +2978,7 @@ async function flushBeforeExit(signal) {
     saveTimer = null;
   }
   try {
+    lastUsageSaveAt = 0; // force persisting admin/usage counters before shutdown
     await saveCloudStore();
   } catch (err) {
     console.error('SIGTERM Firestore flush error:', err?.message || err);
@@ -2166,7 +2994,7 @@ async function startServer() {
   await loadCloudStore();
   pruneInactiveEntities(Date.now());
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`SemCall Relay v2.3.2 listening on :${PORT} (region=${REGION}, fcm=${Boolean(fcmServiceAccount)}, cloudStore=${cloudStoreOk})`);
+    console.log(`SemCall Relay v${SERVER_VERSION} listening on :${PORT} (region=${REGION}, fcm=${Boolean(fcmServiceAccount)}, cloudStore=${cloudStoreOk}, admin=${Boolean(adminUserId && ADMIN_PASSWORD_HASH)}, closedMode=${closedMode})`);
   });
 }
 
