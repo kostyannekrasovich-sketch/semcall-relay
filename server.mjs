@@ -18,7 +18,7 @@ const VOICE_HEADER_LEN = 17; // 1 byte magic + 16 bytes callId ASCII/hex
 const MAX_VOICE_FRAME_BYTES = 1024;
 const AI_PROXY_RATE_LIMIT_PER_MIN = 25;
 const WS_JSON_RATE_LIMIT_PER_MIN = 240;
-const SERVER_VERSION = '2.4.0';
+const SERVER_VERSION = '2.4.1';
 
 // --- E2EE voice notes relay (encrypted blobs only; server never sees keys) ---
 const MEDIA_MAX_BYTES = 256 * 1024;                 // 2 min Opus 12 kbps ~ 190 KB + GCM
@@ -996,21 +996,34 @@ async function saveCloudStore() {
     await firestoreWriteJsonDoc('relay_core', coreObj, accessToken);
     await firestoreWriteJsonDoc('relay_queue', { offlineQueue: prunedQueue }, accessToken);
     if (mediaIndexDirty) {
-      await firestoreWriteJsonDoc('relay_media', { mediaIndex: Object.fromEntries(mediaIndex.entries()) }, accessToken);
       mediaIndexDirty = false;
+      try {
+        await firestoreWriteJsonDoc('relay_media', { mediaIndex: Object.fromEntries(mediaIndex.entries()) }, accessToken);
+      } catch (e) {
+        mediaIndexDirty = true;
+        throw e;
+      }
     }
     if (adminDirty || (usageDirty && now - lastUsageSaveAt > 60_000)) {
-      await firestoreWriteJsonDoc('relay_admin', {
-        closedMode,
-        bannedUsers: Object.fromEntries(bannedUsers.entries()),
-        approvedUsers: Array.from(approvedUsers).slice(-500),
-        pendingDevices: Array.from(pendingDevices.values()).slice(-100),
-        serverTraffic,
-        usage: Object.fromEntries(Array.from(usage.entries()).slice(-500)),
-      }, accessToken);
+      const prevAdminDirty = adminDirty;
+      const prevUsageDirty = usageDirty;
       adminDirty = false;
       usageDirty = false;
       lastUsageSaveAt = now;
+      try {
+        await firestoreWriteJsonDoc('relay_admin', {
+          closedMode,
+          bannedUsers: Object.fromEntries(bannedUsers.entries()),
+          approvedUsers: Array.from(approvedUsers).slice(-500),
+          pendingDevices: Array.from(pendingDevices.values()).slice(-100),
+          serverTraffic,
+          usage: Object.fromEntries(Array.from(usage.entries()).slice(-500)),
+        }, accessToken);
+      } catch (e) {
+        adminDirty = prevAdminDirty || adminDirty;
+        usageDirty = prevUsageDirty || usageDirty;
+        throw e;
+      }
     }
     cloudStoreOk = true;
   } catch (err) {
@@ -2923,6 +2936,7 @@ wss.on('connection', (ws, req) => {
 // Cleanup stale calls, expired rate-limit buckets, and expired offline queues every 30s
 setInterval(() => {
   const now = Date.now();
+  refreshDateKeys(now);
   for (const [cid, session] of activeCalls.entries()) {
     if (now - session.lastFrameAt > 5 * 60 * 1000) {
       clearAllTimersForCall(cid);

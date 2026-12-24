@@ -1,9 +1,9 @@
 {
-    "versionCode":  19,
-    "versionName":  "2.4.0",
-    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.0/SemCall.apk",
-    "sha256":  "5b54871fa0ae25002635c67b6e7fe33f6b9727a07e088d5fe63b742381e7546e",
-    "sizeBytes":  5615333,
-    "changelog":  "E2EE голосовые сообщения (до 2 мин, Opus 12 кбит/с, автоудаление с сервера после скачивания, группы, волна с перемоткой, скорость 1x/1.5x/2x) + Админ-панель (трафик, устройства, IP, бан/разбан, закрытый режим).",
-    "releasedAt":  "2026-12-23T10:29:41Z"
+    "versionCode":  20,
+    "versionName":  "2.4.1",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.1/SemCall.apk",
+    "sha256":  "17dd6b96c51526fc6f18bae22101df8f3d8af7d3986476e53219c076a50b396a",
+    "sizeBytes":  5616681,
+    "changelog":  "Фикс фиксации записи ГС при свайпе вверх, усиление громкости собеседника (+6.4 dB с лимитером), расшифровка ГС вне UI-потока, защита Bluetooth, таймауты загрузки ГС 50с/45с, исправление гонки Firestore и сброса даты на сервере.",
+    "releasedAt":  "2026-12-24T11:31:46Z"
 }
