@@ -1,9 +1,9 @@
 {
-    "versionCode":  23,
-    "versionName":  "2.4.4",
-    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.4/SemCall.apk",
-    "sha256":  "f03844f8bf4a8d26a2761f1b28b89438bb08c9a131e8e36a4df305e3cc5fe066",
-    "sizeBytes":  23724351,
-    "changelog":  "Видеозвонок 1-на-1: убраны мешающие плашки и карточка экономии — настройки (аудио/видео качество и живые МБ) вынесены в компактный кружок-шестерёнку. Исправлена контрастность иконки переключения камеры в светлой теме и перекрытие нажатий поверх видео.",
-    "releasedAt":  "2026-12-27T08:48:57Z"
+    "versionCode":  24,
+    "versionName":  "2.4.5",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.5/SemCall.apk",
+    "sha256":  "511e3545f6455c1e11f894fe591d0f7b7138678d4230c1dc0fd66e58c979541f",
+    "sizeBytes":  23772817,
+    "changelog":  "Подсветка говорящего в группе, чистый полный экран видеозвонка по тапу, перетаскиваемый PiP с прилипанием к углам, ответ свайпом вправо, 3 векторные реакции, QR-проверка ключей контакта, экономия трафика аудио (40 мс / DTX) и видео без потери качества.",
+    "releasedAt":  "2026-12-27T09:21:15Z"
 }
