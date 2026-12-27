@@ -1,9 +1,9 @@
 {
-    "versionCode":  21,
-    "versionName":  "2.4.2",
-    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.2/SemCall.apk",
-    "sha256":  "a16c5f355d42bea953bc30f72e6d1e8f8d74fc7cbe921828ce972c4f5b5d2a0c",
-    "sizeBytes":  23722687,
-    "changelog":  "Видеозвонки 1-на-1 (P2P WebRTC с выбором качества и 0 МБ при выключенной камере), локальная громкость каждого участника в группах (0-200%), честный счётчик расхода МБ/ч, 30-дневная сессия админки и удаление встроенных ключей из APK.",
-    "releasedAt":  "2026-12-27T05:55:45Z"
+    "versionCode":  22,
+    "versionName":  "2.4.3",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.3/SemCall.apk",
+    "sha256":  "3aac35f6b7c9e4750e5cb17a6fa41330791293f01d3a07081fc0fe05a711b2d0",
+    "sizeBytes":  23722691,
+    "changelog":  "Усиление безопасности сервера и клиента: подпись Ed25519 для ИИ-прокси, защита от подмены IP и спама, хэширование админ-сессий, скрытие счётчиков из публичного /health, защита очереди Firestore. Все звонки и чаты полностью совместимы.",
+    "releasedAt":  "2026-12-27T06:16:46Z"
 }

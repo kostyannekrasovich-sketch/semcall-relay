@@ -20,7 +20,10 @@ const AI_PROXY_RATE_LIMIT_PER_MIN = 25;
 const WS_JSON_RATE_LIMIT_PER_MIN = 240;
 const MAX_WS_PER_IP = 25;                       // stops socket flood while allowing home Wi-Fi / CG-NAT
 const MAX_NEW_PROFILES_PER_IP_PER_HOUR = 8;     // limits fake account creation; existing profiles never blocked
-const SERVER_VERSION = '2.4.2';
+const MAX_CHAT_CIPHERTEXT_LEN = 24 * 1024;      // blocks bloated messages from filling Firestore 750 KB doc
+const MAX_CALL_STARTS_PER_MIN = 20;             // stops FCM call-wake spam while allowing normal redials
+const MAX_INVITES_PER_MIN = 20;                 // stops friend_invite push spam
+const SERVER_VERSION = '2.4.3';
 
 // Optional server-side AI key so ZERO API keys ever need to be embedded inside SemCall.apk!
 const SERVER_AI_API_KEY = String(process.env.GROQ_API_KEY || process.env.DEFAULT_AI_API_KEY || '').trim();
@@ -620,14 +623,52 @@ function banUser(userId) {
   return true;
 }
 
+function isPrivateOrLocalIp(ip) {
+  if (!ip) return true;
+  const low = ip.toLowerCase();
+  return (
+    low === '::1' ||
+    low.startsWith('127.') ||
+    low.startsWith('10.') ||
+    low.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(low) ||
+    low.startsWith('fc') ||
+    low.startsWith('fd') ||
+    low.startsWith('fe80:')
+  );
+}
+
 function getClientIp(req) {
-  const raw = String(req?.headers?.['x-forwarded-for'] || req?.socket?.remoteAddress || '').split(',')[0].trim();
-  return raw.replace(/^::ffff:/, '').slice(0, 64);
+  const directProxyIp = String(
+    req?.headers?.['cf-connecting-ip'] ||
+    req?.headers?.['true-client-ip'] ||
+    req?.headers?.['x-render-client-ip'] ||
+    ''
+  ).trim().replace(/^::ffff:/, '').slice(0, 64);
+  if (directProxyIp) return directProxyIp;
+
+  const xff = String(req?.headers?.['x-forwarded-for'] || '');
+  if (xff) {
+    const entries = xff.split(',').map((s) => s.trim().replace(/^::ffff:/, '')).filter(Boolean);
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (!isPrivateOrLocalIp(entries[i])) return entries[i].slice(0, 64);
+    }
+    if (entries.length > 0) return entries[entries.length - 1].slice(0, 64);
+  }
+  return String(req?.socket?.remoteAddress || '').trim().replace(/^::ffff:/, '').slice(0, 64);
+}
+
+function hashAdminToken(raw) {
+  return 'h:' + crypto.createHash('sha256').update(String(raw || ''), 'utf8').digest('hex');
+}
+
+function isKnownRecipient(uid) {
+  return Boolean(uid && (profiles.has(uid) || clients.has(uid) || fcmTokens.has(uid)));
 }
 
 function createAdminSession(userId) {
   const token = crypto.randomBytes(24).toString('hex');
-  adminSessions.set(token, { userId, expiresAt: Date.now() + ADMIN_SESSION_MS, pwdFp: ADMIN_PWD_FP });
+  adminSessions.set(hashAdminToken(token), { userId, expiresAt: Date.now() + ADMIN_SESSION_MS, pwdFp: ADMIN_PWD_FP });
   // Keep at most 10 active admin sessions
   if (adminSessions.size > 10) {
     const oldestKey = adminSessions.keys().next().value;
@@ -641,10 +682,11 @@ function createAdminSession(userId) {
 function isValidAdminSession(req) {
   const tok = String(req.headers['x-admin-token'] || '').trim();
   if (!tok) return false;
-  const s = adminSessions.get(tok);
+  const key = hashAdminToken(tok);
+  const s = adminSessions.get(key);
   if (!s) return false;
   if (Date.now() > s.expiresAt || (ADMIN_PWD_FP && s.pwdFp !== ADMIN_PWD_FP)) {
-    adminSessions.delete(tok);
+    adminSessions.delete(key);
     adminDirty = true;
     scheduleSave();
     return false;
@@ -883,7 +925,13 @@ function applyStoreData(raw) {
     if (a.adminSessions && typeof a.adminSessions === 'object') {
       for (const [tok, s] of Object.entries(a.adminSessions)) {
         if (tok && s && s.userId && Number(s.expiresAt || 0) > now && (!ADMIN_PWD_FP || s.pwdFp === ADMIN_PWD_FP)) {
-          adminSessions.set(tok, s);
+          if (tok.startsWith('h:')) {
+            adminSessions.set(tok, s);
+          } else {
+            // Seamlessly migrate legacy plaintext session tokens to SHA-256 hash without logging owner out
+            adminSessions.set(hashAdminToken(tok), s);
+            adminDirty = true;
+          }
         }
       }
     }
@@ -1031,6 +1079,22 @@ async function saveCloudStore() {
     for (const [uid, items] of offlineQueue.entries()) {
       const fresh = items.filter((item) => item && now - (item.ts || 0) < QUEUE_TTL_MS).slice(-100);
       if (fresh.length > 0) prunedQueue[uid] = fresh;
+    }
+    // Safety cap: keep relay_queue well below Firestore's 750 KB write limit
+    while (Buffer.byteLength(JSON.stringify({ offlineQueue: prunedQueue }), 'utf8') > 650 * 1024) {
+      let largestUid = '';
+      let largestLen = 0;
+      for (const [uid, arr] of Object.entries(prunedQueue)) {
+        if (arr.length > largestLen) {
+          largestLen = arr.length;
+          largestUid = uid;
+        }
+      }
+      if (!largestUid) break;
+      prunedQueue[largestUid].shift();
+      if (prunedQueue[largestUid].length === 0) {
+        delete prunedQueue[largestUid];
+      }
     }
     await firestoreWriteJsonDoc('relay_core', coreObj, accessToken);
     await firestoreWriteJsonDoc('relay_queue', { offlineQueue: prunedQueue }, accessToken);
@@ -1354,9 +1418,7 @@ function readJsonBody(req, maxBytes = 256 * 1024) {
 }
 
 function setCorsHeaders(res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-AI-Api-Key, Authorization, X-User-Id, X-Media-Id, X-Ts, X-Signature, X-To, X-Group-Id, X-Admin-Token');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-store');
 }
 
@@ -1379,20 +1441,11 @@ const server = http.createServer(async (req, res) => {
       version: SERVER_VERSION,
       region: REGION,
       uptimeSec: Math.floor(process.uptime()),
-      onlineUsers: clients.size,
-      activeCalls: activeCalls.size,
-      activeGroupCalls: activeGroupCalls.size,
-      groups: groups.size,
-      profiles: profiles.size,
-      inactiveTtlDays: 7,
       fcmConfigured: Boolean(fcmServiceAccount),
-      fcmTokensCount: fcmTokens.size,
       cloudStoreOk,
       supportsMedia: true,
       supportsAdmin: Boolean(adminUserId && ADMIN_PASSWORD_HASH),
       supportsServerAiKey: Boolean(SERVER_AI_API_KEY),
-      closedMode,
-      mediaCount: mediaIndex.size,
     }));
     return;
   }
@@ -1625,7 +1678,7 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'POST' && pathname === '/api/admin/logout') {
     const tok = String(req.headers['x-admin-token'] || '').trim();
-    if (tok && adminSessions.delete(tok)) {
+    if (tok && adminSessions.delete(hashAdminToken(tok))) {
       adminDirty = true;
       scheduleSave();
     }
@@ -1745,21 +1798,35 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && pathname === '/api/ai-proxy') {
-    const clientIp = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown').split(',')[0].trim();
+    const clientIp = getClientIp(req) || 'unknown';
     if (!checkAiRateLimit(clientIp)) {
       res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ ok: false, error: 'Rate limit exceeded' }));
       return;
     }
+    const userId = String(req.headers['x-user-id'] || '').trim();
+    const ts = Number(req.headers['x-ts'] || 0);
+    const signature = String(req.headers['x-signature'] || '').trim();
+    if (!userId || !ts || !signature) {
+      return sendHttpJson(res, 401, { ok: false, error: 'Missing AI proxy auth headers' });
+    }
+    if (!isAccessAllowed(userId)) {
+      return sendHttpJson(res, 403, { ok: false, error: 'Access denied' });
+    }
+    if (Math.abs(Date.now() - ts) > 5 * 60 * 1000) {
+      return sendHttpJson(res, 401, { ok: false, error: 'Timestamp expired' });
+    }
+    if (!verifyUserSignature(userId, `semcall-ai:${userId}:${ts}`, signature)) {
+      return sendHttpJson(res, 403, { ok: false, error: 'Invalid AI proxy signature' });
+    }
     try {
-      const body = await readJsonBody(req, 256 * 1024);
+      const body = await readJsonBody(req, 32 * 1024);
       const targetUrlStr = String(body.providerUrl || '').trim();
       const clientApiKey = String(req.headers['x-ai-api-key'] || '').trim();
-      const apiKey = clientApiKey || SERVER_AI_API_KEY;
 
-      if (!targetUrlStr || !apiKey) {
+      if (!targetUrlStr) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: false, error: 'Missing providerUrl or API key (neither client nor server key configured)' }));
+        res.end(JSON.stringify({ ok: false, error: 'Missing providerUrl' }));
         return;
       }
 
@@ -1778,11 +1845,26 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      // Host-pin SERVER_AI_API_KEY strictly to api.groq.com so it can never be forwarded elsewhere!
+      let apiKey = clientApiKey;
+      if (!apiKey) {
+        if (parsedTarget.hostname !== 'api.groq.com') {
+          return sendHttpJson(res, 400, { ok: false, error: 'Missing X-AI-Api-Key for this host' });
+        }
+        apiKey = SERVER_AI_API_KEY;
+      }
+      if (!apiKey) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Missing API key (neither client nor server key configured)' }));
+        return;
+      }
+
+      const clampedMaxTokens = Math.min(Math.max(Number(body.max_tokens || 700), 64), 800);
       const forwardPayload = {
         model: body.model,
-        messages: body.messages,
+        messages: Array.isArray(body.messages) ? body.messages.slice(0, 10) : [],
         temperature: typeof body.temperature === 'number' ? body.temperature : 0.2,
-        max_tokens: typeof body.max_tokens === 'number' ? body.max_tokens : 700,
+        max_tokens: clampedMaxTokens,
       };
       if (body.response_format) {
         forwardPayload.response_format = body.response_format;
@@ -1852,6 +1934,8 @@ wss.on('connection', (ws, req) => {
   }
   let authedUserId = null;
   let wsJsonCount = 0;
+  let wsCallStartCount = 0;
+  let wsInviteCount = 0;
   let wsJsonWindowReset = Date.now() + 60_000;
   let lastDeadCallNoticeAt = 0;
 
@@ -1930,6 +2014,8 @@ wss.on('connection', (ws, req) => {
     const nowWindow = Date.now();
     if (nowWindow > wsJsonWindowReset) {
       wsJsonCount = 0;
+      wsCallStartCount = 0;
+      wsInviteCount = 0;
       wsJsonWindowReset = nowWindow + 60_000;
     }
     wsJsonCount++;
@@ -2115,6 +2201,7 @@ wss.on('connection', (ws, req) => {
         const list = Array.isArray(msg.groups) ? msg.groups.slice(0, 64) : [];
         let restored = 0;
         for (const item of list) {
+          if (groups.size >= 2000) break;
           const gid = String(item?.groupId || '').trim().slice(0, 24);
           if (!gid || !/^grp_[a-zA-Z0-9_-]{6,20}$/.test(gid)) continue;
           if (groups.has(gid)) continue;
@@ -2160,7 +2247,7 @@ wss.on('connection', (ws, req) => {
       }
 
       case 'presence_query': {
-        const peerIds = Array.isArray(msg.peerIds) ? msg.peerIds.slice(0, 100) : [];
+        const peerIds = Array.isArray(msg.peerIds) ? msg.peerIds.slice(0, 50) : [];
         const statuses = peerIds.map((pid) => {
           const online = clients.get(pid);
           const prof = profiles.get(pid);
@@ -2183,8 +2270,9 @@ wss.on('connection', (ws, req) => {
       }
 
       case 'friend_invite': {
+        if (++wsInviteCount > MAX_INVITES_PER_MIN) break;
         const to = String(msg.to || '').trim();
-        if (!to || to === authedUserId || !me) break;
+        if (!to || to === authedUserId || !me || !isKnownRecipient(to)) break;
         const payload = {
           type: 'friend_invite',
           from: authedUserId,
@@ -2239,14 +2327,17 @@ wss.on('connection', (ws, req) => {
 
       case 'chat_msg': {
         const to = String(msg.to || '').trim();
-        if (!to || !msg.ciphertext || !msg.nonce || !msg.msgId) break;
+        if (!to || !msg.ciphertext || !msg.nonce || !msg.msgId || !isKnownRecipient(to)) break;
+        const ctStr = String(msg.ciphertext);
+        const nonceStr = String(msg.nonce);
+        if (ctStr.length > MAX_CHAT_CIPHERTEXT_LEN || nonceStr.length > 128) break;
         const mediaHint = msg.mediaHint === 'voice' ? 'voice' : '';
         const payload = {
           type: 'chat_msg',
           from: authedUserId,
           msgId: String(msg.msgId),
-          ciphertext: String(msg.ciphertext),
-          nonce: String(msg.nonce),
+          ciphertext: ctStr,
+          nonce: nonceStr,
           seq: Number(msg.seq || 0),
           ts: Number(msg.ts || Date.now()),
           ...(mediaHint ? { mediaHint } : {}),
@@ -2296,7 +2387,7 @@ wss.on('connection', (ws, req) => {
 
       case 'chat_read': {
         const to = String(msg.to || '').trim();
-        if (!to) break;
+        if (!to || !isKnownRecipient(to)) break;
         const msgIds = Array.isArray(msg.msgIds) ? msg.msgIds.slice(0, 100).map(String) : [];
         const upToTs = Number(msg.upToTs || Date.now());
         enqueueOrDeliver(to, {
@@ -2311,13 +2402,16 @@ wss.on('connection', (ws, req) => {
 
       case 'chat_edit': {
         const to = String(msg.to || '').trim();
-        if (!to || !msg.msgId || !msg.ciphertext || !msg.nonce) break;
+        if (!to || !msg.msgId || !msg.ciphertext || !msg.nonce || !isKnownRecipient(to)) break;
+        const ctStr = String(msg.ciphertext);
+        const nonceStr = String(msg.nonce);
+        if (ctStr.length > MAX_CHAT_CIPHERTEXT_LEN || nonceStr.length > 128) break;
         enqueueOrDeliver(to, {
           type: 'chat_edit',
           from: authedUserId,
           msgId: String(msg.msgId),
-          ciphertext: String(msg.ciphertext),
-          nonce: String(msg.nonce),
+          ciphertext: ctStr,
+          nonce: nonceStr,
           ts: Number(msg.ts || Date.now()),
         }, true);
         sendJson(ws, { type: 'chat_edit_ack', msgId: String(msg.msgId) });
@@ -2326,7 +2420,7 @@ wss.on('connection', (ws, req) => {
 
       case 'chat_delete': {
         const to = String(msg.to || '').trim();
-        if (!to || !msg.msgId) break;
+        if (!to || !msg.msgId || !isKnownRecipient(to)) break;
         enqueueOrDeliver(to, {
           type: 'chat_delete',
           from: authedUserId,
@@ -2552,6 +2646,9 @@ wss.on('connection', (ws, req) => {
         const groupId = String(msg.groupId || '').trim();
         const group = groups.get(groupId);
         if (!group || !group.members.includes(authedUserId) || !msg.ciphertext || !msg.nonce || !msg.msgId) break;
+        const ctStr = String(msg.ciphertext);
+        const nonceStr = String(msg.nonce);
+        if (ctStr.length > MAX_CHAT_CIPHERTEXT_LEN || nonceStr.length > 128) break;
         touchGroup(group);
         const mediaHint = msg.mediaHint === 'voice' ? 'voice' : '';
         const payload = {
@@ -2560,8 +2657,8 @@ wss.on('connection', (ws, req) => {
           from: authedUserId,
           fromName: me?.displayName || 'Участник',
           msgId: String(msg.msgId),
-          ciphertext: String(msg.ciphertext),
-          nonce: String(msg.nonce),
+          ciphertext: ctStr,
+          nonce: nonceStr,
           seq: Number(msg.seq || 0),
           ts: Number(msg.ts || Date.now()),
           ...(mediaHint ? { mediaHint } : {}),
@@ -2625,6 +2722,9 @@ wss.on('connection', (ws, req) => {
         const groupId = String(msg.groupId || '').trim();
         const group = groups.get(groupId);
         if (!group || !group.members.includes(authedUserId) || !msg.msgId || !msg.ciphertext || !msg.nonce) break;
+        const ctStr = String(msg.ciphertext);
+        const nonceStr = String(msg.nonce);
+        if (ctStr.length > MAX_CHAT_CIPHERTEXT_LEN || nonceStr.length > 128) break;
         for (const uid of group.members) {
           if (uid === authedUserId) continue;
           enqueueOrDeliver(uid, {
@@ -2632,8 +2732,8 @@ wss.on('connection', (ws, req) => {
             groupId,
             from: authedUserId,
             msgId: String(msg.msgId),
-            ciphertext: String(msg.ciphertext),
-            nonce: String(msg.nonce),
+            ciphertext: ctStr,
+            nonce: nonceStr,
             ts: Number(msg.ts || Date.now()),
           }, true);
         }
@@ -2738,9 +2838,14 @@ wss.on('connection', (ws, req) => {
 
       // --- 1-on-1 E2EE Calls ---
       case 'call_start': {
+        if (++wsCallStartCount > MAX_CALL_STARTS_PER_MIN) break;
         const to = String(msg.to || '').trim();
         const rawCallId = String(msg.callId || '').slice(0, 16).padEnd(16, '0');
         if (!to || to === authedUserId || !me) break;
+        if (!isKnownRecipient(to)) {
+          sendJson(ws, { type: 'call_ringing', callId: rawCallId, to, peerOnline: false, pushSent: false });
+          break;
+        }
         // Security: prevent hijacking/overwriting another user's active callId
         const existingCall = activeCalls.get(rawCallId);
         if (existingCall && (existingCall.a !== authedUserId || existingCall.b !== to)) {
