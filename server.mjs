@@ -23,7 +23,7 @@ const MAX_NEW_PROFILES_PER_IP_PER_HOUR = 8;     // limits fake account creation;
 const MAX_CHAT_CIPHERTEXT_LEN = 24 * 1024;      // blocks bloated messages from filling Firestore 750 KB doc
 const MAX_CALL_STARTS_PER_MIN = 20;             // stops FCM call-wake spam while allowing normal redials
 const MAX_INVITES_PER_MIN = 20;                 // stops friend_invite push spam
-const SERVER_VERSION = '2.4.4';
+const SERVER_VERSION = '2.4.5';
 
 // Optional server-side AI key so ZERO API keys ever need to be embedded inside SemCall.apk!
 const SERVER_AI_API_KEY = String(process.env.GROQ_API_KEY || process.env.DEFAULT_AI_API_KEY || '').trim();
@@ -3013,7 +3013,7 @@ wss.on('connection', (ws, req) => {
         if (!session || (session.a !== authedUserId && session.b !== authedUserId)) break;
         if (msg.candidate == null) break;
         const candStr = JSON.stringify(msg.candidate);
-        if (candStr.length > 16384) break;
+        if (candStr.length > 65536) break;
         const peerId = session.a === authedUserId ? session.b : session.a;
         addUsage(authedUserId, 'chat', candStr.length);
         enqueueOrDeliver(peerId, {

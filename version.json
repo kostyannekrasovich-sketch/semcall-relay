@@ -1,9 +1,9 @@
 {
-    "versionCode":  25,
-    "versionName":  "2.4.6",
-    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.6/SemCall.apk",
-    "sha256":  "7b9d5e0136348c884b6f0b6e1a8f583ae877fd5416425782605b48030782339e",
-    "sizeBytes":  23773481,
-    "changelog":  "Админ-панель: расписание пинга (по умолчанию 10:00–03:00 по Новосибирску, UTC+7, можно менять время и пояс прямо в админке), сессия администратора 180 дней без повторного ввода пароля при выходе и ошибках сети.",
-    "releasedAt":  "2026-12-27T09:33:07Z"
+    "versionCode":  26,
+    "versionName":  "2.4.7",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.7/SemCall.apk",
+    "sha256":  "3d181611b7ec6fe280e1683b85e8cb86d1f4f6fb7df1cfc2bbac113519d00006",
+    "sizeBytes":  23789865,
+    "changelog":  "Исправлено двустороннее видео (без зависания 2-й камеры) и возвращена плавность камеры без задержек; честные галочки отправлено/доставлено/прочитано; лимит call_ice увеличен до 64 КБ.",
+    "releasedAt":  "2026-12-27T11:05:50Z"
 }
