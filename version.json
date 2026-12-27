@@ -1,9 +1,9 @@
 {
-    "versionCode":  22,
-    "versionName":  "2.4.3",
-    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.3/SemCall.apk",
-    "sha256":  "3aac35f6b7c9e4750e5cb17a6fa41330791293f01d3a07081fc0fe05a711b2d0",
-    "sizeBytes":  23722691,
-    "changelog":  "Усиление безопасности сервера и клиента: подпись Ed25519 для ИИ-прокси, защита от подмены IP и спама, хэширование админ-сессий, скрытие счётчиков из публичного /health, защита очереди Firestore. Все звонки и чаты полностью совместимы.",
-    "releasedAt":  "2026-12-27T06:16:46Z"
+    "versionCode":  23,
+    "versionName":  "2.4.4",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.4/SemCall.apk",
+    "sha256":  "f03844f8bf4a8d26a2761f1b28b89438bb08c9a131e8e36a4df305e3cc5fe066",
+    "sizeBytes":  23724351,
+    "changelog":  "Видеозвонок 1-на-1: убраны мешающие плашки и карточка экономии — настройки (аудио/видео качество и живые МБ) вынесены в компактный кружок-шестерёнку. Исправлена контрастность иконки переключения камеры в светлой теме и перекрытие нажатий поверх видео.",
+    "releasedAt":  "2026-12-27T08:48:57Z"
 }
