@@ -1,9 +1,9 @@
 {
-    "versionCode":  26,
-    "versionName":  "2.4.7",
-    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.7/SemCall.apk",
-    "sha256":  "3d181611b7ec6fe280e1683b85e8cb86d1f4f6fb7df1cfc2bbac113519d00006",
+    "versionCode":  27,
+    "versionName":  "2.4.8",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.8/SemCall.apk",
+    "sha256":  "a984b112af8b9c1be098847b11815b6b9e6a4f34472c905b7a0d51574b5ee733",
     "sizeBytes":  23789865,
-    "changelog":  "Исправлено двустороннее видео (без зависания 2-й камеры) и возвращена плавность камеры без задержек; честные галочки отправлено/доставлено/прочитано; лимит call_ice увеличен до 64 КБ.",
-    "releasedAt":  "2026-12-27T11:05:50Z"
+    "changelog":  "Исправлен чёрный экран при включении 2-й камеры (приоритет VP8 с программным fallback вместо HW-only H.264, переподключение remote sink и requestLayout для MIUI/Samsung).",
+    "releasedAt":  "2026-12-27T14:29:59Z"
 }
