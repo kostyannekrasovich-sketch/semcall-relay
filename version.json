@@ -1,9 +1,9 @@
 {
-    "versionCode":  27,
-    "versionName":  "2.4.8",
-    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.8/SemCall.apk",
-    "sha256":  "a984b112af8b9c1be098847b11815b6b9e6a4f34472c905b7a0d51574b5ee733",
-    "sizeBytes":  23789865,
-    "changelog":  "Исправлен чёрный экран при включении 2-й камеры (приоритет VP8 с программным fallback вместо HW-only H.264, переподключение remote sink и requestLayout для MIUI/Samsung).",
-    "releasedAt":  "2026-12-27T14:29:59Z"
+    "versionCode":  28,
+    "versionName":  "2.4.9",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.9/SemCall.apk",
+    "sha256":  "d895b81961d9b4a301dccd215a779a6af5fbfed8a3a5d913428cdb393b127ac6",
+    "sizeBytes":  23789889,
+    "changelog":  "Полностью исправлен чёрный экран при двустороннем видео (фикс бага PeerConnection.getTransceivers в WebRTC M125 — 0 потерянных кадров на обоих телефонах); добавлено точное время последнего визита (был(а) в 16:20 / 15:23 26.12); добавлено CHANGE_NETWORK_STATE для Wi-Fi↔4G; убрано ложное delivered в группах.",
+    "releasedAt":  "2026-12-27T16:09:34Z"
 }

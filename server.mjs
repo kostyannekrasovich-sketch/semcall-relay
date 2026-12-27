@@ -23,7 +23,7 @@ const MAX_NEW_PROFILES_PER_IP_PER_HOUR = 8;     // limits fake account creation;
 const MAX_CHAT_CIPHERTEXT_LEN = 24 * 1024;      // blocks bloated messages from filling Firestore 750 KB doc
 const MAX_CALL_STARTS_PER_MIN = 20;             // stops FCM call-wake spam while allowing normal redials
 const MAX_INVITES_PER_MIN = 20;                 // stops friend_invite push spam
-const SERVER_VERSION = '2.4.5';
+const SERVER_VERSION = '2.4.6';
 
 // Optional server-side AI key so ZERO API keys ever need to be embedded inside SemCall.apk!
 const SERVER_AI_API_KEY = String(process.env.GROQ_API_KEY || process.env.DEFAULT_AI_API_KEY || '').trim();
@@ -2312,12 +2312,15 @@ wss.on('connection', (ws, req) => {
 
       case 'presence_query': {
         const peerIds = Array.isArray(msg.peerIds) ? msg.peerIds.slice(0, 50) : [];
+        const now = Date.now();
         const statuses = peerIds.map((pid) => {
           const online = clients.get(pid);
+          const isOnline = Boolean(online && online.ws.readyState === 1);
           const prof = profiles.get(pid);
           return {
             userId: pid,
-            online: Boolean(online && online.ws.readyState === 1),
+            online: isOnline,
+            lastSeenAt: isOnline ? now : Number(prof?.updatedAt || 0),
             countryCode: online?.countryCode || prof?.countryCode || null,
             displayName: online?.displayName || prof?.displayName || null,
           };
@@ -3128,6 +3131,11 @@ wss.on('connection', (ws, req) => {
     }
     if (current && current.ws === ws) {
       clients.delete(authedUserId);
+      const prof = profiles.get(authedUserId);
+      if (prof) {
+        prof.updatedAt = Date.now();
+        scheduleSave();
+      }
     }
     // Give brief reconnect grace period instead of immediately killing active 1-on-1 calls
     const userIdClosed = authedUserId;
