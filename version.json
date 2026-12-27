@@ -1,9 +1,9 @@
 {
-    "versionCode":  24,
-    "versionName":  "2.4.5",
-    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.5/SemCall.apk",
-    "sha256":  "511e3545f6455c1e11f894fe591d0f7b7138678d4230c1dc0fd66e58c979541f",
-    "sizeBytes":  23772817,
-    "changelog":  "Подсветка говорящего в группе, чистый полный экран видеозвонка по тапу, перетаскиваемый PiP с прилипанием к углам, ответ свайпом вправо, 3 векторные реакции, QR-проверка ключей контакта, экономия трафика аудио (40 мс / DTX) и видео без потери качества.",
-    "releasedAt":  "2026-12-27T09:21:15Z"
+    "versionCode":  25,
+    "versionName":  "2.4.6",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.6/SemCall.apk",
+    "sha256":  "7b9d5e0136348c884b6f0b6e1a8f583ae877fd5416425782605b48030782339e",
+    "sizeBytes":  23773481,
+    "changelog":  "Админ-панель: расписание пинга (по умолчанию 10:00–03:00 по Новосибирску, UTC+7, можно менять время и пояс прямо в админке), сессия администратора 180 дней без повторного ввода пароля при выходе и ошибках сети.",
+    "releasedAt":  "2026-12-27T09:33:07Z"
 }

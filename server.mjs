@@ -23,7 +23,7 @@ const MAX_NEW_PROFILES_PER_IP_PER_HOUR = 8;     // limits fake account creation;
 const MAX_CHAT_CIPHERTEXT_LEN = 24 * 1024;      // blocks bloated messages from filling Firestore 750 KB doc
 const MAX_CALL_STARTS_PER_MIN = 20;             // stops FCM call-wake spam while allowing normal redials
 const MAX_INVITES_PER_MIN = 20;                 // stops friend_invite push spam
-const SERVER_VERSION = '2.4.3';
+const SERVER_VERSION = '2.4.4';
 
 // Optional server-side AI key so ZERO API keys ever need to be embedded inside SemCall.apk!
 const SERVER_AI_API_KEY = String(process.env.GROQ_API_KEY || process.env.DEFAULT_AI_API_KEY || '').trim();
@@ -44,7 +44,7 @@ const ADMIN_USER_ID_ENV = String(process.env.ADMIN_USER_ID || '').trim();
 const ADMIN_PWD_FP = ADMIN_PASSWORD_HASH
   ? crypto.createHash('sha256').update(ADMIN_PASSWORD_HASH, 'utf8').digest('hex').slice(0, 12)
   : '';
-const ADMIN_SESSION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days persisted, invalidated if password changes!
+const ADMIN_SESSION_MS = 180 * 24 * 60 * 60 * 1000; // 180 days persisted, invalidated if password changes!
 const ADMIN_MAX_FAILS = 5;
 const ADMIN_LOCK_MS = 15 * 60 * 1000;
 const RENDER_MONTHLY_LIMIT_BYTES = 100 * 1024 * 1024 * 1024;
@@ -370,6 +370,35 @@ const bannedUsers = new Map();    // userId -> { displayName, at }
 const approvedUsers = new Set();  // used only when closedMode = true
 const pendingDevices = new Map(); // userId -> { userId, displayName, countryCode, deviceModel, osVersion, appVersion, lastIp, at }
 const adminSessions = new Map();  // token -> { userId, expiresAt }
+const PUBLIC_SELF_URL = String(process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+const SELF_PING_INTERVAL_MS = 10 * 60 * 1000;
+let pingSchedule = {
+  enabled: true,
+  startHour: 10,     // 10:00 Novosibirsk (UTC+7)
+  endHour: 3,        // 03:00 Novosibirsk (UTC+7)
+  tzOffsetHours: 7,
+};
+let lastSelfPingAt = 0;
+let lastSelfPingOk = false;
+
+function clampHour(v, fallback) {
+  const n = Math.floor(Number(v));
+  if (!Number.isFinite(n)) return fallback;
+  return ((n % 24) + 24) % 24;
+}
+
+function isInsidePingWindow(nowMs = Date.now(), sched = pingSchedule) {
+  if (!sched || !sched.enabled) return false;
+  const tz = Math.max(-12, Math.min(14, Math.floor(Number(sched.tzOffsetHours ?? 7))));
+  const start = clampHour(sched.startHour, 10);
+  const end = clampHour(sched.endHour, 3);
+  if (start === end) return true; // 24/7
+  const utcHour = new Date(nowMs).getUTCHours();
+  const localHour = ((utcHour + tz) % 24 + 24) % 24;
+  return start < end
+    ? (localHour >= start && localHour < end)
+    : (localHour >= start || localHour < end);
+}
 const usage = new Map();          // userId -> { mo, dy, call, chat, media, day }
 const serverTraffic = { mo: '', outBytes: 0, inBytes: 0, dy: '', dayOut: 0 };
 const adminFails = new Map();     // key (userId / ip) -> { count, until }
@@ -751,6 +780,16 @@ function buildAdminStats() {
       fcmConfigured: Boolean(fcmServiceAccount),
       cloudStoreOk,
       closedMode,
+      pingSchedule: {
+        enabled: Boolean(pingSchedule.enabled),
+        startHour: clampHour(pingSchedule.startHour, 10),
+        endHour: clampHour(pingSchedule.endHour, 3),
+        tzOffsetHours: Math.max(-12, Math.min(14, Math.floor(Number(pingSchedule.tzOffsetHours ?? 7)))),
+        inWindowNow: isInsidePingWindow(now, pingSchedule),
+        lastPingAt: lastSelfPingAt,
+        lastPingOk: lastSelfPingOk,
+        hasPublicUrl: Boolean(PUBLIC_SELF_URL),
+      },
     },
     devices: devices.slice(0, 300),
     pending: Array.from(pendingDevices.values()).sort((a, b) => b.at - a.at).slice(0, 50),
@@ -921,6 +960,14 @@ function applyStoreData(raw) {
       for (const [uid, u] of Object.entries(a.usage)) {
         if (uid && u && typeof u === 'object') usage.set(uid, u);
       }
+    }
+    if (a.pingSchedule && typeof a.pingSchedule === 'object') {
+      pingSchedule = {
+        enabled: Boolean(a.pingSchedule.enabled),
+        startHour: clampHour(a.pingSchedule.startHour, 10),
+        endHour: clampHour(a.pingSchedule.endHour, 3),
+        tzOffsetHours: Math.max(-12, Math.min(14, Math.floor(Number(a.pingSchedule.tzOffsetHours ?? 7)))),
+      };
     }
     if (a.adminSessions && typeof a.adminSessions === 'object') {
       for (const [tok, s] of Object.entries(a.adminSessions)) {
@@ -1122,6 +1169,7 @@ async function saveCloudStore() {
           adminSessions: Object.fromEntries(Array.from(adminSessions.entries()).slice(-10)),
           serverTraffic,
           usage: Object.fromEntries(Array.from(usage.entries()).slice(-500)),
+          pingSchedule,
         }, accessToken);
       } catch (e) {
         adminDirty = prevAdminDirty || adminDirty;
@@ -1162,6 +1210,7 @@ function scheduleSave() {
           adminSessions: Object.fromEntries(Array.from(adminSessions.entries()).slice(-10)),
           serverTraffic,
           usage: Object.fromEntries(Array.from(usage.entries()).slice(-500)),
+          pingSchedule,
         },
       };
       fs.writeFileSync(STORE_PATH, JSON.stringify(data), 'utf8');
@@ -1731,6 +1780,21 @@ const server = http.createServer(async (req, res) => {
           }
           if (adminUserId) approvedUsers.add(adminUserId);
         }
+        adminDirty = true;
+        scheduleSave();
+      } else if (action === 'set_ping_schedule') {
+        const nextEnabled = body.enabled !== undefined ? Boolean(body.enabled) : Boolean(pingSchedule.enabled);
+        const nextStart = body.startHour !== undefined ? clampHour(body.startHour, pingSchedule.startHour) : pingSchedule.startHour;
+        const nextEnd = body.endHour !== undefined ? clampHour(body.endHour, pingSchedule.endHour) : pingSchedule.endHour;
+        const nextTz = body.tzOffsetHours !== undefined
+          ? Math.max(-12, Math.min(14, Math.floor(Number(body.tzOffsetHours))))
+          : pingSchedule.tzOffsetHours;
+        pingSchedule = {
+          enabled: nextEnabled,
+          startHour: nextStart,
+          endHour: nextEnd,
+          tzOffsetHours: Number.isFinite(nextTz) ? nextTz : 7,
+        };
         adminDirty = true;
         scheduleSave();
       } else {
@@ -3197,6 +3261,19 @@ async function startServer() {
   pruneInactiveEntities(Date.now());
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`SemCall Relay v${SERVER_VERSION} listening on :${PORT} (region=${REGION}, fcm=${Boolean(fcmServiceAccount)}, cloudStore=${cloudStoreOk}, admin=${Boolean(adminUserId && ADMIN_PASSWORD_HASH)}, closedMode=${closedMode})`);
+    if (PUBLIC_SELF_URL) {
+      setInterval(async () => {
+        if (!isInsidePingWindow(Date.now(), pingSchedule)) return;
+        try {
+          const resp = await fetchWithTimeout(`${PUBLIC_SELF_URL}/health`, {}, 5000);
+          lastSelfPingAt = Date.now();
+          lastSelfPingOk = Boolean(resp && resp.ok);
+        } catch {
+          lastSelfPingAt = Date.now();
+          lastSelfPingOk = false;
+        }
+      }, SELF_PING_INTERVAL_MS);
+    }
   });
 }
 
