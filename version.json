@@ -1,9 +1,9 @@
 {
-    "versionCode":  20,
-    "versionName":  "2.4.1",
-    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.1/SemCall.apk",
-    "sha256":  "17dd6b96c51526fc6f18bae22101df8f3d8af7d3986476e53219c076a50b396a",
-    "sizeBytes":  5616681,
-    "changelog":  "Фикс фиксации записи ГС при свайпе вверх, усиление громкости собеседника (+6.4 dB с лимитером), расшифровка ГС вне UI-потока, защита Bluetooth, таймауты загрузки ГС 50с/45с, исправление гонки Firestore и сброса даты на сервере.",
-    "releasedAt":  "2026-12-24T11:31:46Z"
+    "versionCode":  21,
+    "versionName":  "2.4.2",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.2/SemCall.apk",
+    "sha256":  "a16c5f355d42bea953bc30f72e6d1e8f8d74fc7cbe921828ce972c4f5b5d2a0c",
+    "sizeBytes":  23722687,
+    "changelog":  "Видеозвонки 1-на-1 (P2P WebRTC с выбором качества и 0 МБ при выключенной камере), локальная громкость каждого участника в группах (0-200%), честный счётчик расхода МБ/ч, 30-дневная сессия админки и удаление встроенных ключей из APK.",
+    "releasedAt":  "2026-12-27T05:55:45Z"
 }

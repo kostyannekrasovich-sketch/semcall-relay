@@ -18,7 +18,12 @@ const VOICE_HEADER_LEN = 17; // 1 byte magic + 16 bytes callId ASCII/hex
 const MAX_VOICE_FRAME_BYTES = 1024;
 const AI_PROXY_RATE_LIMIT_PER_MIN = 25;
 const WS_JSON_RATE_LIMIT_PER_MIN = 240;
-const SERVER_VERSION = '2.4.1';
+const MAX_WS_PER_IP = 25;                       // stops socket flood while allowing home Wi-Fi / CG-NAT
+const MAX_NEW_PROFILES_PER_IP_PER_HOUR = 8;     // limits fake account creation; existing profiles never blocked
+const SERVER_VERSION = '2.4.2';
+
+// Optional server-side AI key so ZERO API keys ever need to be embedded inside SemCall.apk!
+const SERVER_AI_API_KEY = String(process.env.GROQ_API_KEY || process.env.DEFAULT_AI_API_KEY || '').trim();
 
 // --- E2EE voice notes relay (encrypted blobs only; server never sees keys) ---
 const MEDIA_MAX_BYTES = 256 * 1024;                 // 2 min Opus 12 kbps ~ 190 KB + GCM
@@ -33,12 +38,30 @@ const MEDIA_ID_RE = /^[a-f0-9]{16,32}$/;
 // --- Admin panel ---
 const ADMIN_PASSWORD_HASH = String(process.env.ADMIN_PASSWORD_HASH || '').trim(); // pbkdf2-sha256$iter$saltB64$hashB64
 const ADMIN_USER_ID_ENV = String(process.env.ADMIN_USER_ID || '').trim();
-const ADMIN_SESSION_MS = 15 * 60 * 1000;
+const ADMIN_PWD_FP = ADMIN_PASSWORD_HASH
+  ? crypto.createHash('sha256').update(ADMIN_PASSWORD_HASH, 'utf8').digest('hex').slice(0, 12)
+  : '';
+const ADMIN_SESSION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days persisted, invalidated if password changes!
 const ADMIN_MAX_FAILS = 5;
 const ADMIN_LOCK_MS = 15 * 60 * 1000;
 const RENDER_MONTHLY_LIMIT_BYTES = 100 * 1024 * 1024 * 1024;
 
 const aiRateBuckets = new Map(); // ip -> { count, resetAt }
+const ipRegBuckets = new Map();  // ip -> { count, resetAt }
+const ipWsCounts = new Map();    // ip -> active WS connection count
+
+function checkNewProfileRateLimit(ip) {
+  if (!ip) return true;
+  const now = Date.now();
+  const bucket = ipRegBuckets.get(ip);
+  if (!bucket || now > bucket.resetAt) {
+    ipRegBuckets.set(ip, { count: 1, resetAt: now + 60 * 60 * 1000 });
+    return true;
+  }
+  if (bucket.count >= MAX_NEW_PROFILES_PER_IP_PER_HOUR) return false;
+  bucket.count++;
+  return true;
+}
 
 function checkAiRateLimit(ip) {
   const now = Date.now();
@@ -604,7 +627,14 @@ function getClientIp(req) {
 
 function createAdminSession(userId) {
   const token = crypto.randomBytes(24).toString('hex');
-  adminSessions.set(token, { userId, expiresAt: Date.now() + ADMIN_SESSION_MS });
+  adminSessions.set(token, { userId, expiresAt: Date.now() + ADMIN_SESSION_MS, pwdFp: ADMIN_PWD_FP });
+  // Keep at most 10 active admin sessions
+  if (adminSessions.size > 10) {
+    const oldestKey = adminSessions.keys().next().value;
+    if (oldestKey) adminSessions.delete(oldestKey);
+  }
+  adminDirty = true;
+  scheduleSave();
   return token;
 }
 
@@ -613,8 +643,10 @@ function isValidAdminSession(req) {
   if (!tok) return false;
   const s = adminSessions.get(tok);
   if (!s) return false;
-  if (Date.now() > s.expiresAt) {
+  if (Date.now() > s.expiresAt || (ADMIN_PWD_FP && s.pwdFp !== ADMIN_PWD_FP)) {
     adminSessions.delete(tok);
+    adminDirty = true;
+    scheduleSave();
     return false;
   }
   return s.userId === adminUserId;
@@ -848,6 +880,13 @@ function applyStoreData(raw) {
         if (uid && u && typeof u === 'object') usage.set(uid, u);
       }
     }
+    if (a.adminSessions && typeof a.adminSessions === 'object') {
+      for (const [tok, s] of Object.entries(a.adminSessions)) {
+        if (tok && s && s.userId && Number(s.expiresAt || 0) > now && (!ADMIN_PWD_FP || s.pwdFp === ADMIN_PWD_FP)) {
+          adminSessions.set(tok, s);
+        }
+      }
+    }
   }
 }
 
@@ -1016,6 +1055,7 @@ async function saveCloudStore() {
           bannedUsers: Object.fromEntries(bannedUsers.entries()),
           approvedUsers: Array.from(approvedUsers).slice(-500),
           pendingDevices: Array.from(pendingDevices.values()).slice(-100),
+          adminSessions: Object.fromEntries(Array.from(adminSessions.entries()).slice(-10)),
           serverTraffic,
           usage: Object.fromEntries(Array.from(usage.entries()).slice(-500)),
         }, accessToken);
@@ -1055,6 +1095,7 @@ function scheduleSave() {
           bannedUsers: Object.fromEntries(bannedUsers.entries()),
           approvedUsers: Array.from(approvedUsers).slice(-500),
           pendingDevices: Array.from(pendingDevices.values()).slice(-100),
+          adminSessions: Object.fromEntries(Array.from(adminSessions.entries()).slice(-10)),
           serverTraffic,
           usage: Object.fromEntries(Array.from(usage.entries()).slice(-500)),
         },
@@ -1349,6 +1390,7 @@ const server = http.createServer(async (req, res) => {
       cloudStoreOk,
       supportsMedia: true,
       supportsAdmin: Boolean(adminUserId && ADMIN_PASSWORD_HASH),
+      supportsServerAiKey: Boolean(SERVER_AI_API_KEY),
       closedMode,
       mediaCount: mediaIndex.size,
     }));
@@ -1367,6 +1409,7 @@ const server = http.createServer(async (req, res) => {
       supportsGroupCalls: true,
       supportsMedia: true,
       supportsAdmin: Boolean(adminUserId && ADMIN_PASSWORD_HASH),
+      supportsServerAiKey: Boolean(SERVER_AI_API_KEY),
       supportsFcm: Boolean(fcmServiceAccount),
       cloudStoreOk,
       supportsAiProxy: true,
@@ -1421,6 +1464,10 @@ const server = http.createServer(async (req, res) => {
       } else {
         if (toPeer === userId || bannedUsers.has(toPeer)) {
           return sendHttpJson(res, 400, { ok: false, error: 'Invalid recipient' });
+        }
+        // Anti-spam: refuse storing voice blobs addressed to completely nonexistent random IDs
+        if (!profiles.has(toPeer) && !clients.has(toPeer) && !fcmTokens.has(toPeer)) {
+          return sendHttpJson(res, 404, { ok: false, error: 'Recipient not found' });
         }
         pending = [toPeer];
       }
@@ -1576,6 +1623,15 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (req.method === 'POST' && pathname === '/api/admin/logout') {
+    const tok = String(req.headers['x-admin-token'] || '').trim();
+    if (tok && adminSessions.delete(tok)) {
+      adminDirty = true;
+      scheduleSave();
+    }
+    return sendHttpJson(res, 200, { ok: true });
+  }
+
   if (req.method === 'GET' && pathname === '/api/admin/stats') {
     if (!isValidAdminSession(req)) {
       return sendHttpJson(res, 401, { ok: false, error: 'Сессия истекла' });
@@ -1698,11 +1754,12 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await readJsonBody(req, 256 * 1024);
       const targetUrlStr = String(body.providerUrl || '').trim();
-      const apiKey = String(req.headers['x-ai-api-key'] || '').trim();
+      const clientApiKey = String(req.headers['x-ai-api-key'] || '').trim();
+      const apiKey = clientApiKey || SERVER_AI_API_KEY;
 
       if (!targetUrlStr || !apiKey) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: false, error: 'Missing providerUrl or X-AI-Api-Key header' }));
+        res.end(JSON.stringify({ ok: false, error: 'Missing providerUrl or API key (neither client nor server key configured)' }));
         return;
       }
 
@@ -1785,6 +1842,14 @@ wss.on('connection', (ws, req) => {
 
   const nonce = crypto.randomBytes(24).toString('hex');
   const clientIp = getClientIp(req);
+  if (clientIp) {
+    const curIpCount = ipWsCounts.get(clientIp) || 0;
+    if (curIpCount >= MAX_WS_PER_IP) {
+      try { ws.close(4029, 'Too many connections from IP'); } catch {}
+      return;
+    }
+    ipWsCounts.set(clientIp, curIpCount + 1);
+  }
   let authedUserId = null;
   let wsJsonCount = 0;
   let wsJsonWindowReset = Date.now() + 60_000;
@@ -1930,6 +1995,12 @@ wss.on('connection', (ws, req) => {
         scheduleSave();
         sendJson(ws, { type: 'auth_error', code: 'PENDING_APPROVAL', error: 'Ожидание одобрения администратора' });
         ws.close(4011, 'Pending approval');
+        return;
+      }
+
+      if (!profiles.has(userId) && userId !== adminUserId && !checkNewProfileRateLimit(clientIp)) {
+        sendJson(ws, { type: 'auth_error', code: 'RATE_LIMITED', error: 'Слишком много новых профилей с этого IP. Попробуйте позже.' });
+        ws.close(4029, 'Registration rate limit');
         return;
       }
 
@@ -2771,7 +2842,11 @@ wss.on('connection', (ws, req) => {
         const callId = String(msg.callId || '');
         const session = activeCalls.get(callId);
         if (!session || (session.a !== authedUserId && session.b !== authedUserId)) break;
+        if (msg.candidate == null) break;
+        const candStr = JSON.stringify(msg.candidate);
+        if (candStr.length > 16384) break;
         const peerId = session.a === authedUserId ? session.b : session.a;
+        addUsage(authedUserId, 'chat', candStr.length);
         enqueueOrDeliver(peerId, {
           type: 'call_ice',
           callId,
@@ -2871,6 +2946,11 @@ wss.on('connection', (ws, req) => {
 
   ws.on('close', () => {
     clearTimeout(authTimer);
+    if (clientIp) {
+      const nextCount = (ipWsCounts.get(clientIp) || 1) - 1;
+      if (nextCount <= 0) ipWsCounts.delete(clientIp);
+      else ipWsCounts.set(clientIp, nextCount);
+    }
     if (!authedUserId) return;
     const current = clients.get(authedUserId);
     if (current && current.ws !== ws) {
@@ -2957,6 +3037,9 @@ setInterval(() => {
   }
   for (const [ip, bucket] of aiRateBuckets.entries()) {
     if (now > bucket.resetAt) aiRateBuckets.delete(ip);
+  }
+  for (const [ip, bucket] of ipRegBuckets.entries()) {
+    if (now > bucket.resetAt) ipRegBuckets.delete(ip);
   }
   let queueDirty = false;
   for (const [uid, items] of offlineQueue.entries()) {
