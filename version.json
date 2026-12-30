@@ -1,9 +1,9 @@
 {
-    "versionCode":  28,
-    "versionName":  "2.4.9",
-    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.4.9/SemCall.apk",
-    "sha256":  "d895b81961d9b4a301dccd215a779a6af5fbfed8a3a5d913428cdb393b127ac6",
-    "sizeBytes":  23789889,
-    "changelog":  "Полностью исправлен чёрный экран при двустороннем видео (фикс бага PeerConnection.getTransceivers в WebRTC M125 — 0 потерянных кадров на обоих телефонах); добавлено точное время последнего визита (был(а) в 16:20 / 15:23 26.12); добавлено CHANGE_NETWORK_STATE для Wi-Fi↔4G; убрано ложное delivered в группах.",
-    "releasedAt":  "2026-12-27T16:09:34Z"
+    "versionCode":  29,
+    "versionName":  "2.5.0",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.5.0/SemCall.apk",
+    "sha256":  "87dc4b8871aa86b2a57a098c7c2564e4c01f46db9900735d6f2338d885cd7736",
+    "sizeBytes":  23791013,
+    "changelog":  "v2.5.0: Обход видео без VPN для Египта (Шарм-эль-Шейх) и Африки (E2EE 0xA3 поверх TLS-443, авто-переключение при сбое P2P и выбор Авто/TLS-443/P2P в настройках видео); расширение своей камеры и обмен своя/собеседник (тап по PiP или кнопка сверху). Сервер v2.4.7.",
+    "releasedAt":  "2026-12-30T04:58:59Z"
 }
