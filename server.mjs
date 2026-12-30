@@ -14,8 +14,11 @@ const FCM_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days: keep push tokens 
 const FCM_RESERVED_KEYS = new Set(['from', 'message_type', 'collapse_key', 'notification']);
 const VOICE_FRAME_MAGIC = 0xA1;
 const GROUP_VOICE_FRAME_MAGIC = 0xA2;
+const VIDEO_FRAME_MAGIC = 0xA3;
 const VOICE_HEADER_LEN = 17; // 1 byte magic + 16 bytes callId ASCII/hex
 const MAX_VOICE_FRAME_BYTES = 1024;
+const MAX_VIDEO_FRAME_BYTES = 28 * 1024; // JPEG E2EE relay frame cap (Egypt/Africa DPI bypass)
+const MAX_VIDEO_PEER_BUFFER_BYTES = 128 * 1024; // drop video if peer WS is backed up to protect audio!
 const AI_PROXY_RATE_LIMIT_PER_MIN = 25;
 const WS_JSON_RATE_LIMIT_PER_MIN = 240;
 const MAX_WS_PER_IP = 25;                       // stops socket flood while allowing home Wi-Fi / CG-NAT
@@ -23,7 +26,7 @@ const MAX_NEW_PROFILES_PER_IP_PER_HOUR = 8;     // limits fake account creation;
 const MAX_CHAT_CIPHERTEXT_LEN = 24 * 1024;      // blocks bloated messages from filling Firestore 750 KB doc
 const MAX_CALL_STARTS_PER_MIN = 20;             // stops FCM call-wake spam while allowing normal redials
 const MAX_INVITES_PER_MIN = 20;                 // stops friend_invite push spam
-const SERVER_VERSION = '2.4.6';
+const SERVER_VERSION = '2.4.7';
 
 // Optional server-side AI key so ZERO API keys ever need to be embedded inside SemCall.apk!
 const SERVER_AI_API_KEY = String(process.env.GROQ_API_KEY || process.env.DEFAULT_AI_API_KEY || '').trim();
@@ -2017,15 +2020,16 @@ wss.on('connection', (ws, req) => {
   }, 15000);
 
   ws.on('message', (data, isBinary) => {
-    // Fast-path binary E2EE voice frame relay (1-on-1 0xA1 & group 0xA2)
+    // Fast-path binary E2EE media relay (1-on-1 audio 0xA1, group audio 0xA2, 1-on-1 bypass video 0xA3)
     if (isBinary) {
       if (!authedUserId) return;
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
-      if (buf.length <= VOICE_HEADER_LEN || buf.length > MAX_VOICE_FRAME_BYTES) return;
+      if (buf.length <= VOICE_HEADER_LEN) return;
       const magic = buf[0];
       const callId = buf.subarray(1, VOICE_HEADER_LEN).toString('utf8');
 
       if (magic === VOICE_FRAME_MAGIC) {
+        if (buf.length > MAX_VOICE_FRAME_BYTES) return;
         const session = activeCalls.get(callId);
         if (!session || (session.a !== authedUserId && session.b !== authedUserId)) {
           const now = Date.now();
@@ -2049,6 +2053,7 @@ wss.on('connection', (ws, req) => {
       }
 
       if (magic === GROUP_VOICE_FRAME_MAGIC) {
+        if (buf.length > MAX_VOICE_FRAME_BYTES) return;
         const gc = activeGroupCalls.get(callId);
         if (!gc || !gc.participants.has(authedUserId)) {
           const now = Date.now();
@@ -2069,6 +2074,23 @@ wss.on('connection', (ws, req) => {
             addServerOut(buf.length);
             addUsage(peerId, 'call', buf.length);
           }
+        }
+        return;
+      }
+
+      if (magic === VIDEO_FRAME_MAGIC) {
+        if (buf.length < VOICE_HEADER_LEN + 4 + 12 + 16 || buf.length > MAX_VIDEO_FRAME_BYTES) return;
+        const session = activeCalls.get(callId);
+        if (!session || !session.accepted || (session.a !== authedUserId && session.b !== authedUserId)) return;
+        const targetId = session.a === authedUserId ? session.b : session.a;
+        session.lastFrameAt = Date.now();
+        serverTraffic.inBytes += buf.length;
+        addUsage(authedUserId, 'call', buf.length);
+        const target = clients.get(targetId);
+        if (target && target.ws.readyState === 1 && target.ws.bufferedAmount < MAX_VIDEO_PEER_BUFFER_BYTES) {
+          target.ws.send(buf, { binary: true, compress: false });
+          addServerOut(buf.length);
+          addUsage(targetId, 'call', buf.length);
         }
         return;
       }
