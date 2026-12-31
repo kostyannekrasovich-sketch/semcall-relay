@@ -1,9 +1,9 @@
 {
-    "versionCode":  29,
-    "versionName":  "2.5.0",
-    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.5.0/SemCall.apk",
-    "sha256":  "87dc4b8871aa86b2a57a098c7c2564e4c01f46db9900735d6f2338d885cd7736",
-    "sizeBytes":  23791013,
-    "changelog":  "v2.5.0: Обход видео без VPN для Египта (Шарм-эль-Шейх) и Африки (E2EE 0xA3 поверх TLS-443, авто-переключение при сбое P2P и выбор Авто/TLS-443/P2P в настройках видео); расширение своей камеры и обмен своя/собеседник (тап по PiP или кнопка сверху). Сервер v2.4.7.",
-    "releasedAt":  "2026-12-30T04:58:59Z"
+    "versionCode":  30,
+    "versionName":  "2.6.0",
+    "apkUrl":  "https://github.com/kostyannekrasovich-sketch/semcall-relay/releases/download/v2.6.0/SemCall.apk",
+    "sha256":  "2e3734e655c0e8f3470e69d3865164081a983c192e5da3756632833c4249e925",
+    "sizeBytes":  23811877,
+    "changelog":  "v2.6.0: тихие голосовые комнаты (Discord-стиль «N в эфире»), смена голоса в звонках, показ всего экрана 1-на-1, мягкие звуки действий, индикатор «печатает/записывает ГС», обновлённый дизайн Dark/Light Blurple и точная диагностика WSS.",
+    "releasedAt":  "2026-12-31T16:54:43Z"
 }
