@@ -26,7 +26,7 @@ const MAX_NEW_PROFILES_PER_IP_PER_HOUR = 8;     // limits fake account creation;
 const MAX_CHAT_CIPHERTEXT_LEN = 24 * 1024;      // blocks bloated messages from filling Firestore 750 KB doc
 const MAX_CALL_STARTS_PER_MIN = 20;             // stops FCM call-wake spam while allowing normal redials
 const MAX_INVITES_PER_MIN = 20;                 // stops friend_invite push spam
-const SERVER_VERSION = '2.4.7';
+const SERVER_VERSION = '2.4.8';
 
 // Optional server-side AI key so ZERO API keys ever need to be embedded inside SemCall.apk!
 const SERVER_AI_API_KEY = String(process.env.GROQ_API_KEY || process.env.DEFAULT_AI_API_KEY || '').trim();
@@ -2005,6 +2005,7 @@ wss.on('connection', (ws, req) => {
   let wsInviteCount = 0;
   let wsJsonWindowReset = Date.now() + 60_000;
   let lastDeadCallNoticeAt = 0;
+  const lastTypingSentAt = new Map();
 
   sendJson(ws, {
     type: 'challenge',
@@ -2848,7 +2849,56 @@ wss.on('connection', (ws, req) => {
         break;
       }
 
-      // --- Group Audio Calls (Multi-party E2EE) ---
+      // --- Typing / Recording voice indicator (ephemeral, 0 DB writes, 0 FCM) ---
+      case 'typing': {
+        if (!me) break;
+        const isGroup = Boolean(msg.isGroup);
+        const targetId = String(isGroup ? (msg.groupId || msg.to || '') : (msg.to || '')).trim();
+        const mode = String(msg.mode || 'typing');
+        if (!targetId || targetId === authedUserId) break;
+        if (mode !== 'typing' && mode !== 'recording' && mode !== 'idle') break;
+        const now = Date.now();
+        const rateKey = `${isGroup ? 'g' : 'd'}:${targetId}`;
+        const prevTs = lastTypingSentAt.get(rateKey) || 0;
+        if (mode !== 'idle' && now - prevTs < 900) break;
+        lastTypingSentAt.set(rateKey, now);
+        if (lastTypingSentAt.size > 200) lastTypingSentAt.clear();
+
+        if (isGroup) {
+          const group = groups.get(targetId);
+          if (!group || !group.members.includes(authedUserId)) break;
+          const ev = {
+            type: 'typing',
+            isGroup: true,
+            groupId: targetId,
+            from: authedUserId,
+            fromName: me.displayName,
+            mode,
+            ts: now,
+          };
+          for (const memberId of group.members) {
+            if (memberId === authedUserId) continue;
+            const peer = clients.get(memberId);
+            if (peer && peer.ws.readyState === 1) sendJson(peer.ws, ev);
+          }
+        } else {
+          if (!isKnownRecipient(targetId)) break;
+          const peer = clients.get(targetId);
+          if (peer && peer.ws.readyState === 1) {
+            sendJson(peer.ws, {
+              type: 'typing',
+              isGroup: false,
+              from: authedUserId,
+              fromName: me.displayName,
+              mode,
+              ts: now,
+            });
+          }
+        }
+        break;
+      }
+
+      // --- Group Voice Rooms (Silent Discord-style entry, NO loud FCM ring push) ---
       case 'group_call_start': {
         const groupId = String(msg.groupId || '').trim();
         const group = groups.get(groupId);
@@ -2857,7 +2907,7 @@ wss.on('connection', (ws, req) => {
 
         let gc = findActiveCallForGroup(groupId);
         if (gc) {
-          // Join already-active group call instead of duplicating
+          // Join already-active voice room instead of duplicating
           gc.participants.set(authedUserId, { userId: authedUserId, displayName: me.displayName, muted: false });
           if (gc.participants.size >= 2) gc.hadTwoOrMore = true;
           gc.lastFrameAt = Date.now();
@@ -2886,7 +2936,8 @@ wss.on('connection', (ws, req) => {
           lastFrameAt: Date.now(),
         };
         activeGroupCalls.set(callId, gc);
-        broadcastGroupCallState(gc, 'active', true);
+        // Silent voice room: update online members live (green "N в эфире" badge), zero loud ring push!
+        broadcastGroupCallState(gc, 'active', false);
         break;
       }
 
